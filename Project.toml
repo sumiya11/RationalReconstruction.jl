@@ -3,7 +3,11 @@ uuid = "ea5ef25d-ad27-44af-b35f-4bbb82caf202"
 authors = ["Fabrice Rouillier <Fabrice.Rouillier@inria.fr>"]
 version = "0.2.0"
 
+[deps]
+Primes = "27ebfcd6-29c5-5fa9-bf4b-fb8fc14df3ae"
+
 [compat]
+Primes = "0.5"
 julia = "1.10"
 
 [extras]

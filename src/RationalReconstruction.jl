@@ -13,7 +13,8 @@ reduces to its image modulo a witness prime left out of the lift.
 """
 module RationalReconstruction
 
-export Chains, crt_precompute, crt!, mqrr, reconstruct, fits, crt_and_ratrec!, settled, reopen!
+export Chains, crt_precompute, crt!, mqrr, reconstruct, fits, crt_and_ratrec!, settled, reopen!,
+       lift, LiftResult
 
 const G = Base.GMP.MPZ
 
@@ -373,5 +374,8 @@ function crt_and_ratrec!(
     foreach(bottom!, eachindex(table_zz))
     all(iszero, idx)
 end
+
+
+include("lift.jl")
 
 end

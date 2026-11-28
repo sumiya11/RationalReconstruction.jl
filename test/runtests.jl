@@ -12,7 +12,7 @@ end
 img(c, p) = mod(numerator(c) * invmod(denominator(c), p), p)
 
 # lifts `vecs`, adding `step` primes per round; the last prime of a round is the witness
-function lift(vecs; step = 4, ntasks = 1)
+function lift_vecs(vecs; step = 4, ntasks = 1)
     ps = primes_below(2^28, 4000)
     qq = [zeros(Rational{BigInt}, length(v)) for v in vecs]
     zz = [[BigInt(0) for _ in v] for v in vecs]
@@ -52,15 +52,15 @@ end
                 [big(rand(rng, -10^5:10^5)) // (L * big(rand(rng, 1:big(10)^20))) for _ in 1:30],
                 [big(rand(rng, -big(10)^60:big(10)^60)) // big(rand(rng, 1:10^3)) for _ in 1:30],
                 [big(rand(rng, -10^9:10^9)) // big(1) for _ in 1:30]]
-        qq, used = lift(vecs)
+        qq, used = lift_vecs(vecs)
         @test qq == vecs
     end
     @testset "windows side by side" begin
         rng = MersenneTwister(2)
         L = big(rand(rng, 1:big(10)^600))
         vecs = [[big(rand(rng, -big(10)^1500:big(10)^1500)) // L for _ in 1:60] for _ in 1:3]
-        q1, u1 = lift(vecs; step = 16)
-        q4, u4 = lift(vecs; step = 16, ntasks = 4)
+        q1, u1 = lift_vecs(vecs; step = 16)
+        q4, u4 = lift_vecs(vecs; step = 16, ntasks = 4)
         @test q1 == vecs && q4 == vecs
     end
     @testset "both ends, settled, reopen!" begin
@@ -78,7 +78,9 @@ end
         @test settled(ch, idx, 1, 11) == collect(1:10) && qq[1][1:10] == v[1:10]
         reopen!(ch, idx, 1, 11)
         @test idx[1] == 11 && ch.lo[1] == 1 && isempty(settled(ch, idx, 1, 11))
-        qq, used = lift([v, reverse(v)])
+        qq, used = lift_vecs([v, reverse(v)])
         @test qq == [v, reverse(v)]
     end
 end
+
+include("lift.jl")
