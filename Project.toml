@@ -1,7 +1,7 @@
 name = "RationalReconstruction"
 uuid = "ea5ef25d-ad27-44af-b35f-4bbb82caf202"
 authors = ["Fabrice Rouillier <Fabrice.Rouillier@inria.fr>"]
-version = "0.1.0"
+version = "0.2.0"
 
 [compat]
 julia = "1.10"

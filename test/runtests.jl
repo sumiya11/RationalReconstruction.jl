@@ -63,4 +63,22 @@ end
         q4, u4 = lift(vecs; step = 16, ntasks = 4)
         @test q1 == vecs && q4 == vecs
     end
+    @testset "both ends, settled, reopen!" begin
+        rng = MersenneTwister(3)
+        # small coefficients at the bottom, a large one at the top: the bottom settles first
+        v = vcat([big(rand(rng, -100:100)) // big(rand(rng, 1:100)) for _ in 1:10],
+                 [big(rand(rng, -big(10)^300:big(10)^300)) // big(rand(rng, 1:big(10)^300))])
+        ps = primes_below(2^28, 8)
+        moduli, w = ps[1:7], ps[8]
+        qq, zz, idx = [zeros(Rational{BigInt}, 11)], [[BigInt(0) for _ in 1:11]], [11]
+        ch = Chains(1)
+        ok = crt_and_ratrec!(qq, zz, [[[img(c, p) for c in v]] for p in moduli], moduli, idx, ch,
+                             (i, j, c) -> fits(c, img(v[j], w), w))
+        @test !ok && idx[1] == 11 && ch.lo[1] == 11
+        @test settled(ch, idx, 1, 11) == collect(1:10) && qq[1][1:10] == v[1:10]
+        reopen!(ch, idx, 1, 11)
+        @test idx[1] == 11 && ch.lo[1] == 1 && isempty(settled(ch, idx, 1, 11))
+        qq, used = lift([v, reverse(v)])
+        @test qq == [v, reverse(v)]
+    end
 end
