@@ -1,3 +1,4 @@
+
 """
     RationalReconstruction
 
@@ -13,7 +14,7 @@ reduces to its image modulo a witness prime left out of the lift.
 """
 module RationalReconstruction
 
-export Chains, crt_precompute, crt!, mqrr, reconstruct, fits, crt_and_ratrec!
+export Chains, crt_precompute, crt!, mqrr, reconstruct, fits, crt_and_ratrec!, settled, reopen!
 
 const G = Base.GMP.MPZ
 
@@ -21,15 +22,41 @@ const G = Base.GMP.MPZ
     Chains(n)
 
 The state of the reconstruction of `n` vectors: per vector, the lcm of the
-denominators found so far (its chain), and whether its last coefficient was
-found scaled by the denominator of the coefficient before it.
+denominators found so far (its chain), whether its last coefficient found from
+the top (from the bottom) was scaled by the denominator of its neighbour, and
+`lo`, the first coefficient still open from the bottom, how many coefficients each
+side has given, and the bits of the modulus at the last failure from the bottom.
 """
 struct Chains
     dens::Vector{BigInt}
     above::BitVector
     need::Vector{Int}
+    below::BitVector
+    lo::Vector{Int}
+    ntop::Vector{Int}
+    nbot::Vector{Int}
+    failbot::Vector{Int}
 end
-Chains(n::Integer) = Chains(ones(BigInt, n), falses(n), zeros(Int, n))
+Chains(n::Integer) = Chains(ones(BigInt, n), falses(n), zeros(Int, n), falses(n), ones(Int, n),
+                            zeros(Int, n), zeros(Int, n), zeros(Int, n))
+
+"""
+    settled(ch, idx, i, n) -> indices
+
+The coefficients of vector `i` (of length `n`) already settled.
+"""
+settled(ch::Chains, idx, i, n) = idx[i] == 0 ? (1:n) : vcat(1:(ch.lo[i]-1), (idx[i]+1):n)
+
+"""
+    reopen!(ch, idx, i, n)
+
+Vector `i` (of length `n`) open again, its chain started afresh.
+"""
+function reopen!(ch::Chains, idx, i, n)
+    idx[i], ch.lo[i] = n, 1
+    ch.dens[i], ch.above[i], ch.below[i], ch.need[i] = 1, false, false, 0
+    ch.ntop[i], ch.nbot[i], ch.failbot[i] = 0, 0, 0
+end
 
 """
     crt_precompute(moduli) -> (M, mults)
@@ -216,17 +243,19 @@ end
     crt_and_ratrec!(table_qq, table_zz, images, moduli, idx, chains, accept; ntasks = 1) -> Bool
 
 Lift the vectors whose images modulo `moduli[k]` are `images[k]` (vector `i`,
-coefficient `j`: `images[k][i][j]`), from the top down: `idx[i]` is the last
-coefficient of vector `i` still open, and is lowered as coefficients settle;
-`table_zz` receives the residues modulo the product of the moduli and
-`table_qq` the rationals. A coefficient is kept where `accept(i, j, c)` holds.
-`chains` (`Chains`) carries the denominators from one call to the next.
-Returns whether every coefficient is settled.
+coefficient `j`: `images[k][i][j]`), from both ends: from the top while it
+settles, then from the bottom; `idx[i]` is the last coefficient of vector `i`
+still open from the top (`0` once the vector is settled) and `chains.lo[i]` the
+first one from the bottom. `table_zz` receives the residues modulo the product
+of the moduli and `table_qq` the rationals. A coefficient is kept where
+`accept(i, j, c)` holds. `chains` (`Chains`) carries the denominators from one
+call to the next. Returns whether every coefficient is settled.
 
-With `ntasks > 1` and a modulus of at least 4000 bits: the first open
-coefficient of each vector is tried alone, then the next ones by windows of
-`ntasks`, doubled while every coefficient settles, side by side; a
-coefficient of a window that fails is tried again alone.
+Each coefficient is tried scaled by the chain of its vector, by the denominator
+of its settled neighbour, by the chain of the vector before, and by the lcm of
+all the chains. With `ntasks > 1` and a modulus of at least 4000 bits, the top
+of each vector is tried by windows of `ntasks` coefficients, doubled while
+every coefficient settles, side by side; then the bottom, one by one.
 """
 function crt_and_ratrec!(
     table_qq::Vector{Vector{Rational{BigInt}}},
@@ -242,24 +271,28 @@ function crt_and_ratrec!(
     T = threshold(M)
     Mbits = ndigits(M, base = 2)
     wk = _Work(M, T)
+    glob = reduce(lcm, ch.dens; init = BigInt(1))
+    isopen(i) = idx[i] >= ch.lo[i]
 
-    # coefficient j of vector i scaled by `chain` and, at the top of the open part, by the
-    # denominator of the coefficient above: (rational, scaled by the one above) or nothing
-    function try1(i, j, chain, top, useneed = true, wk = wk)
+    # coefficient j of vector i, its settled neighbour nb (0 if none), flag: the last one found
+    # on this side was scaled by its neighbour; (rational, scaled by the neighbour, chain
+    # changed, bits of MQRR) or nothing
+    function try1(i, j, chain, nb, flag, useneed = true, wk = wk, gl = glob)
         u = table_zz[i][j]
         crt!(u, M, mults, (images[k][i][j] for k in eachindex(images)), wk.t1, wk.t2)
         acc = c -> accept(i, j, c)
-        da = top && j < length(table_qq[i]) ? denominator(table_qq[i][j+1]) : chain
+        da = nb > 0 ? denominator(table_qq[i][nb]) : chain
         # the chain of the vector before, a guess where the vectors share their denominators
         dg = i > 1 ? ch.dens[i-1] : chain
         a_new, g_new = da != chain, dg != chain && dg != da
+        G_new = gl != chain && gl != da && gl != dg
         # MQRR only where the modulus may be as large as the last MQRR of the vector needed
-        need = ch.need[i]
-        full = !useneed || Mbits >= need
-        for k in (ch.above[i] && a_new ? (2, 1, 3) : (1, 2, 3))
+        full = !useneed || Mbits >= ch.need[i]
+        for k in (flag && a_new ? (2, 1, 3, 4) : (1, 2, 3, 4))
             k == 2 && !a_new && continue
             k == 3 && !g_new && continue
-            L = k == 1 ? chain : k == 2 ? da : dg
+            k == 4 && !G_new && continue
+            L = k == 1 ? chain : k == 2 ? da : k == 3 ? dg : gl
             r = _reconstruct(u, L, M, T, acc, wk; full = full)
             r === nothing && continue
             # the chain is unchanged where the rational was read as a small integer over it
@@ -267,52 +300,78 @@ function crt_and_ratrec!(
         end
         nothing
     end
-    function settled!(i, j, r)
+    function settled!(i, j, r, top)
         table_qq[i][j] = r[1]
-        r[3] && (ch.dens[i] = lcm(ch.dens[i], denominator(r[1])))
+        r[3] && (ch.dens[i] = lcm(ch.dens[i], denominator(r[1])); glob = lcm(glob, ch.dens[i]))
         r[4] > 0 && (ch.need[i] = r[4])
-        ch.above[i] = r[2]
-        idx[i] = j - 1
+        if top
+            ch.above[i] = r[2]
+            idx[i] = j - 1
+            ch.ntop[i] += 1
+        else
+            ch.below[i] = r[2]
+            ch.lo[i] = j + 1
+            ch.nbot[i] += 1
+        end
+        if !isopen(i)
+            idx[i] = 0
+            ch.lo[i] = 1
+        end
+    end
+    topnb(i, j) = j < length(table_qq[i]) ? j + 1 : 0
+    # from the bottom, one by one, while it settles; where the top has given more, the bottom is
+    # tried again only once the modulus has grown by a quarter since its last failure
+    function bottom!(i)
+        ch.ntop[i] > ch.nbot[i] && 4 * Mbits < 5 * ch.failbot[i] && return
+        while isopen(i)
+            j = ch.lo[i]
+            r = try1(i, j, ch.dens[i], j > 1 ? j - 1 : 0, ch.below[i])
+            r === nothing && (ch.failbot[i] = Mbits; return)
+            settled!(i, j, r, false)
+        end
     end
 
-    if ntasks <= 1 || ndigits(M, base = 2) < 4000
+    if ntasks <= 1 || Mbits < 4000
         for i in eachindex(table_zz)
-            for j in (idx[i]):-1:1
-                r = try1(i, j, ch.dens[i], true)
+            while isopen(i)
+                j = idx[i]
+                r = try1(i, j, ch.dens[i], topnb(i, j), ch.above[i])
                 r === nothing && break
-                settled!(i, j, r)
+                settled!(i, j, r, true)
             end
+            bottom!(i)
         end
         return all(iszero, idx)
     end
 
     w = zeros(Int, length(table_zz))
     for i in eachindex(table_zz)
+        isopen(i) || continue
         j = idx[i]
-        j == 0 && continue
-        r = try1(i, j, ch.dens[i], true)
+        r = try1(i, j, ch.dens[i], topnb(i, j), ch.above[i])
         r === nothing && continue
-        settled!(i, j, r)
-        w[i] = ntasks
+        settled!(i, j, r, true)
+        isopen(i) && (w[i] = ntasks)
     end
     while any(>(0), w)
-        jobs = [(i, j) for i in eachindex(w) if w[i] > 0 for j in idx[i]:-1:max(1, idx[i] - w[i] + 1)]
+        jobs = [(i, j) for i in eachindex(w) if w[i] > 0 for j in idx[i]:-1:max(ch.lo[i], idx[i] - w[i] + 1)]
         out = Vector{Any}(undef, length(jobs))
-        d0 = copy(ch.dens)
+        d0, g0 = copy(ch.dens), glob
         Threads.@threads :dynamic for t in eachindex(jobs)
             i, j = jobs[t]
-            out[t] = try1(i, j, d0[i], j == idx[i], false, _Work(M, T))
+            out[t] = try1(i, j, d0[i], j == idx[i] ? topnb(i, j) : 0, ch.above[i], false, _Work(M, T), g0)
         end
         for t in eachindex(jobs)
             i, j = jobs[t]
-            (w[i] > 0 && j == idx[i]) || continue
-            r = out[t] === nothing ? try1(i, j, ch.dens[i], true, false) : out[t]
-            r === nothing ? (w[i] = 0) : settled!(i, j, r)
+            (w[i] > 0 && isopen(i) && j == idx[i]) || continue
+            r = out[t] === nothing ? try1(i, j, ch.dens[i], topnb(i, j), ch.above[i], false) : out[t]
+            r === nothing ? (w[i] = 0) : settled!(i, j, r, true)
         end
         for i in eachindex(w)
-            w[i] > 0 && (w[i] = idx[i] == 0 ? 0 : 2 * w[i])
+            w[i] > 0 && (w[i] = isopen(i) ? 2 * w[i] : 0)
         end
     end
+    foreach(bottom!, eachindex(table_zz))
     all(iszero, idx)
 end
 
