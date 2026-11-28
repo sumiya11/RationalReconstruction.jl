@@ -1,0 +1,66 @@
+using RationalReconstruction, Test, Random
+
+# primes below 2^28, downwards
+function primes_below(x, n)
+    ps = Int[]; p = x
+    while length(ps) < n
+        p -= 1
+        all(d -> p % d != 0, 2:isqrt(p)) && push!(ps, p)
+    end
+    ps
+end
+img(c, p) = mod(numerator(c) * invmod(denominator(c), p), p)
+
+# lifts `vecs`, adding `step` primes per round; the last prime of a round is the witness
+function lift(vecs; step = 4, ntasks = 1)
+    ps = primes_below(2^28, 4000)
+    qq = [zeros(Rational{BigInt}, length(v)) for v in vecs]
+    zz = [[BigInt(0) for _ in v] for v in vecs]
+    idx = [length(v) for v in vecs]
+    ch = Chains(length(vecs))
+    used = 0
+    while true
+        used += step
+        moduli = ps[1:used-1]; w = ps[used]
+        images = [[[img(c, p) for c in v] for v in vecs] for p in moduli]
+        wit = [[img(c, w) for c in v] for v in vecs]
+        ok = crt_and_ratrec!(qq, zz, images, moduli, idx, ch, (i, j, c) -> fits(c, wit[i][j], w); ntasks = ntasks)
+        ok && return qq, used
+    end
+end
+
+@testset "RationalReconstruction" begin
+    @testset "mqrr" begin
+        M = big(268435399) * big(268435367) * big(268435361)
+        for c in (3 // big(7), -5 // big(123456789), big(2)^40 // big(3), 1 // big(2)^60)
+            u = mod(numerator(c) * invmod(denominator(c), M), M)
+            r = reconstruct(u, big(1), M, RationalReconstruction.threshold(M), x -> x == c)
+            @test r == c
+        end
+    end
+    @testset "crt" begin
+        moduli = [268435399, 268435367, 268435361]
+        M, mults = crt_precompute(moduli)
+        x = big(123456789012345678901234)
+        @test crt!(BigInt(), M, mults, [mod(x, m) for m in moduli]) == mod(x, M)
+    end
+    @testset "vectors" begin
+        rng = MersenneTwister(1)
+        # a shared denominator, its divisors in the coefficients, unbalanced sizes
+        L = big(rand(rng, 1:big(10)^30)) * big(rand(rng, 1:big(10)^30))
+        vecs = [[big(rand(rng, -big(10)^40:big(10)^40)) // L for _ in 1:30],
+                [big(rand(rng, -10^5:10^5)) // (L * big(rand(rng, 1:big(10)^20))) for _ in 1:30],
+                [big(rand(rng, -big(10)^60:big(10)^60)) // big(rand(rng, 1:10^3)) for _ in 1:30],
+                [big(rand(rng, -10^9:10^9)) // big(1) for _ in 1:30]]
+        qq, used = lift(vecs)
+        @test qq == vecs
+    end
+    @testset "windows side by side" begin
+        rng = MersenneTwister(2)
+        L = big(rand(rng, 1:big(10)^600))
+        vecs = [[big(rand(rng, -big(10)^1500:big(10)^1500)) // L for _ in 1:60] for _ in 1:3]
+        q1, u1 = lift(vecs; step = 16)
+        q4, u4 = lift(vecs; step = 16, ntasks = 4)
+        @test q1 == vecs && q4 == vecs
+    end
+end

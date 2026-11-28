@@ -1,0 +1,10 @@
+# This file is machine-generated - editing it directly is not advised
+
+julia_version = "1.13.2"
+manifest_format = "2.1"
+project_hash = "b276f29cb2ccad2343434558fe9618603678b326"
+
+[[deps.RationalReconstruction]]
+path = "."
+uuid = "ea5ef25d-ad27-44af-b35f-4bbb82caf202"
+version = "0.1.0"

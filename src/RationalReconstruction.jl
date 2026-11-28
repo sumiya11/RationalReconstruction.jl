@@ -1,0 +1,319 @@
+"""
+    RationalReconstruction
+
+Multi-modular lifting of vectors of rationals: Chinese remaindering of their
+images modulo word-size primes, then rational reconstruction coefficient by
+coefficient, each vector keeping the chain of the denominators found so far.
+
+A coefficient is scaled by the chain of its vector, or by the denominator of
+the coefficient before it, then read as an integer where the scaled residue is
+small, else reconstructed by maximal quotient rational reconstruction (MQRR,
+Monagan 2004). It is kept only where the caller accepts it, typically where it
+reduces to its image modulo a witness prime left out of the lift.
+"""
+module RationalReconstruction
+
+export Chains, crt_precompute, crt!, mqrr, reconstruct, fits, crt_and_ratrec!
+
+const G = Base.GMP.MPZ
+
+"""
+    Chains(n)
+
+The state of the reconstruction of `n` vectors: per vector, the lcm of the
+denominators found so far (its chain), and whether its last coefficient was
+found scaled by the denominator of the coefficient before it.
+"""
+struct Chains
+    dens::Vector{BigInt}
+    above::BitVector
+    need::Vector{Int}
+end
+Chains(n::Integer) = Chains(ones(BigInt, n), falses(n), zeros(Int, n))
+
+"""
+    crt_precompute(moduli) -> (M, mults)
+
+The product `M` of the pairwise coprime `moduli` and the multipliers
+`mults[k] = (M/m_k)·((M/m_k)^{-1} mod m_k)`.
+"""
+function crt_precompute(moduli::AbstractVector{<:Integer})
+    M = prod(BigInt, moduli)
+    mults = Vector{BigInt}(undef, length(moduli))
+    for k in eachindex(moduli)
+        c = div(M, moduli[k])
+        mults[k] = c * invmod(mod(c, moduli[k]), BigInt(moduli[k]))
+    end
+    M, mults
+end
+
+"""
+    crt!(buf, M, mults, rems, tmp1 = BigInt(), tmp2 = BigInt()) -> buf
+
+`buf` = the residue in [0, M) congruent to `rems[k]` modulo each modulus.
+"""
+function crt!(buf::BigInt, M::BigInt, mults::Vector{BigInt}, rems, tmp1::BigInt = BigInt(), tmp2::BigInt = BigInt())
+    G.set_ui!(tmp1, 0)
+    for (k, r) in enumerate(rems)
+        G.mul_ui!(tmp2, mults[k], UInt(r))
+        G.add!(tmp1, tmp2)
+    end
+    G.fdiv_r!(buf, tmp1, M)
+    buf
+end
+
+"""
+    mqrr(M, v, T) -> ((r, t), (r', t')) or nothing
+
+One pass of the extended Euclidean algorithm on (M, v), 0 < v < M: the pair
+r_k, t_k (r_k ≡ t_k v mod M) just before the first quotient at least 2^T, and
+the one just before the largest quotient. `nothing` where no quotient reaches
+2^T.
+"""
+function mqrr(M::BigInt, v::BigInt, T::Int)
+    r0, r1, r = G.set(M), G.set(v), BigInt()
+    t0, t1, t = BigInt(0), BigInt(1), BigInt()
+    q, x, y, z, w = BigInt(), BigInt(), BigInt(), BigInt(), BigInt()
+    bound = big(1) << T
+    first = nothing
+    best, bn, bd = BigInt(0), BigInt(), BigInt()
+    while !iszero(r1)
+        # Lehmer (Knuth, algorithm L): the quotients of the 62 leading bits, as long as they are
+        # those of the numbers, applied at once; a quotient of at least 2^T ends the run, its
+        # step is made below in full
+        n0 = Int(G.sizeinbase(r0, 2))
+        if n0 > 128 && n0 - Int(G.sizeinbase(r1, 2)) < 31
+            sh = n0 - 62
+            G.fdiv_q_2exp!(w, r0, sh); a = Int128(w)
+            G.fdiv_q_2exp!(w, r1, sh); b = Int128(w)
+            A, B, C, D = Int128(1), Int128(0), Int128(0), Int128(1)
+            while b + C != 0 && b + D != 0
+                q1 = fld(a + A, b + C)
+                q1 == fld(a + B, b + D) || break
+                (T < 62 && q1 >= Int128(1) << T) && break
+                A, C = C, A - q1 * C
+                B, D = D, B - q1 * D
+                a, b = b, a - q1 * b
+            end
+            if B != 0
+                # (r0, r1) = (A r0 + B r1, C r0 + D r1), and the same for (t0, t1)
+                G.mul_si!(x, r0, Int(A)); G.mul_si!(y, r1, Int(B)); G.add!(x, y)
+                G.mul_si!(z, r0, Int(C)); G.mul_si!(y, r1, Int(D)); G.add!(z, y)
+                r0, r1, x, z = x, z, r0, r1
+                G.mul_si!(x, t0, Int(A)); G.mul_si!(y, t1, Int(B)); G.add!(x, y)
+                G.mul_si!(z, t0, Int(C)); G.mul_si!(y, t1, Int(D)); G.add!(z, y)
+                t0, t1, x, z = x, z, t0, t1
+                continue
+            end
+        end
+        G.tdiv_qr!(q, r, r0, r1)
+        if G.cmp(q, bound) >= 0 && G.cmp(q, best) > 0
+            G.set!(best, q); G.set!(bn, r1); G.set!(bd, t1)
+            first === nothing && (first = (G.set(r1), G.set(t1)))
+        end
+        G.mul!(t, q, t1); G.sub!(t, t0, t)
+        r0, r1, r = r1, r, r0
+        t0, t1, t = t1, t, t0
+    end
+    first === nothing && return nothing
+    first, (bn, bd)
+end
+
+"""
+    threshold(M) -> T
+
+MQRR's threshold for the modulus `M`: ⌈log₂ of the bit length of M⌉ + 10.
+"""
+threshold(M::BigInt) = ceil(Int, log2(ndigits(M, base = 2))) + 10
+
+_as_rational(r::BigInt, t::BigInt) = isone(gcd(r, t)) ? (t < 0 ? -r : r) // abs(t) : nothing
+
+"""
+    reconstruct(u, L, M, T, accept) -> Rational{BigInt} or nothing
+
+The rational c ≡ u mod M whose denominator is a multiple of `L` over some f:
+v = u·L mod M is read as the integer of least absolute value where it is below
+M/2^(T+1), else MQRR on v gives n/f; c = v/L or n/(f·L), returned where
+`accept(c)` holds.
+"""
+function reconstruct(u::BigInt, L::BigInt, M::BigInt, T::Int, accept)
+    r = _reconstruct(u, L, M, T, accept, _Work(M, T))
+    r === nothing ? nothing : r[1]
+end
+
+# reconstruct, with a buffer; also returns whether the rational was read as a small
+# integer over L (its denominator then divides L)
+# |a| compared with |b|, and x mod p for a word p, without allocation (GMP)
+_cmpabs(a::BigInt, b::BigInt) = ccall((:__gmpz_cmpabs, Base.GMP.libgmp), Cint, (Ref{BigInt}, Ref{BigInt}), a, b)
+_fdiv_ui(x::BigInt, p::UInt64) = ccall((:__gmpz_fdiv_ui, Base.GMP.libgmp), Culong, (Ref{BigInt}, Culong), x, p)
+
+# The buffers of one reconstruction: the residue, its scaled value, the signed value, a gcd,
+# the two of crt!, and the bounds of the round (M/2, and M/2^(T+1) under which v is small)
+struct _Work
+    u::BigInt
+    v::BigInt
+    s::BigInt
+    g::BigInt
+    t1::BigInt
+    t2::BigInt
+    half::BigInt
+    small::BigInt
+end
+_Work(M::BigInt, T::Int) = _Work(BigInt(), BigInt(), BigInt(), BigInt(), BigInt(), BigInt(), M >> 1, (M - 1) >> (T + 1))
+
+# x = a / b where b divides a (GMP's mpz_divexact)
+_divexact!(x::BigInt, a::BigInt, b::BigInt) =
+    (ccall((:__gmpz_divexact, Base.GMP.libgmp), Cvoid, (Ref{BigInt}, Ref{BigInt}, Ref{BigInt}), x, a, b); x)
+
+# s/L in lowest terms, L > 0, by exact divisions
+function _over(s::BigInt, L::BigInt, g::BigInt = BigInt())
+    isone(L) && return Base.unsafe_rational(G.set(s), BigInt(1))
+    G.gcd!(g, s, L)
+    isone(g) && return Base.unsafe_rational(G.set(s), G.set(L))
+    n, d = BigInt(), BigInt()
+    _divexact!(n, s, g); _divexact!(d, L, g)
+    Base.unsafe_rational(n, d)
+end
+
+function _reconstruct(u::BigInt, L::BigInt, M::BigInt, T::Int, accept, w::_Work; full::Bool = true)
+    v, s = w.v, w.s
+    if isone(L)
+        G.set!(v, u)
+    else
+        G.mul!(v, u, L)
+        G.fdiv_r!(v, v, M)
+    end
+    G.cmp(v, w.half) > 0 ? G.sub!(s, v, M) : G.set!(s, v)
+    if _cmpabs(s, w.small) <= 0
+        c = _over(s, L, w.g)
+        return accept(c) ? (c, true, 0) : nothing
+    end
+    (iszero(v) || !full) && return nothing
+    m = mqrr(M, v, T)
+    m === nothing && return nothing
+    for (k, (rk, tk)) in enumerate(m)
+        k == 2 && rk == m[1][1] && tk == m[1][2] && break
+        r = _as_rational(rk, tk)
+        r === nothing && continue
+        c = numerator(r) // (denominator(r) * L)
+        accept(c) && return (c, false, ndigits(rk, base = 2) + ndigits(tk, base = 2) + T)
+    end
+    nothing
+end
+
+"""
+    fits(c, z, p) -> Bool
+
+Whether the rational `c` reduces to `z` modulo the prime `p`.
+"""
+function fits(c::Rational{BigInt}, z, p)
+    q = UInt64(p)
+    dp = _fdiv_ui(denominator(c), q)
+    !iszero(dp) && _fdiv_ui(numerator(c), q) == UInt64(mod(UInt128(z) * UInt128(dp), q))
+end
+
+"""
+    crt_and_ratrec!(table_qq, table_zz, images, moduli, idx, chains, accept; ntasks = 1) -> Bool
+
+Lift the vectors whose images modulo `moduli[k]` are `images[k]` (vector `i`,
+coefficient `j`: `images[k][i][j]`), from the top down: `idx[i]` is the last
+coefficient of vector `i` still open, and is lowered as coefficients settle;
+`table_zz` receives the residues modulo the product of the moduli and
+`table_qq` the rationals. A coefficient is kept where `accept(i, j, c)` holds.
+`chains` (`Chains`) carries the denominators from one call to the next.
+Returns whether every coefficient is settled.
+
+With `ntasks > 1` and a modulus of at least 4000 bits: the first open
+coefficient of each vector is tried alone, then the next ones by windows of
+`ntasks`, doubled while every coefficient settles, side by side; a
+coefficient of a window that fails is tried again alone.
+"""
+function crt_and_ratrec!(
+    table_qq::Vector{Vector{Rational{BigInt}}},
+    table_zz::Vector{Vector{BigInt}},
+    images::AbstractVector,
+    moduli::AbstractVector{<:Integer},
+    idx::Vector{Int},
+    ch::Chains,
+    accept;
+    ntasks::Int = 1
+)
+    M, mults = crt_precompute(moduli)
+    T = threshold(M)
+    Mbits = ndigits(M, base = 2)
+    wk = _Work(M, T)
+
+    # coefficient j of vector i scaled by `chain` and, at the top of the open part, by the
+    # denominator of the coefficient above: (rational, scaled by the one above) or nothing
+    function try1(i, j, chain, top, useneed = true, wk = wk)
+        u = table_zz[i][j]
+        crt!(u, M, mults, (images[k][i][j] for k in eachindex(images)), wk.t1, wk.t2)
+        acc = c -> accept(i, j, c)
+        da = top && j < length(table_qq[i]) ? denominator(table_qq[i][j+1]) : chain
+        # the chain of the vector before, a guess where the vectors share their denominators
+        dg = i > 1 ? ch.dens[i-1] : chain
+        a_new, g_new = da != chain, dg != chain && dg != da
+        # MQRR only where the modulus may be as large as the last MQRR of the vector needed
+        need = ch.need[i]
+        full = !useneed || Mbits >= need
+        for k in (ch.above[i] && a_new ? (2, 1, 3) : (1, 2, 3))
+            k == 2 && !a_new && continue
+            k == 3 && !g_new && continue
+            L = k == 1 ? chain : k == 2 ? da : dg
+            r = _reconstruct(u, L, M, T, acc, wk; full = full)
+            r === nothing && continue
+            # the chain is unchanged where the rational was read as a small integer over it
+            return (r[1], k == 2, !(k == 1 && r[2]), r[3])
+        end
+        nothing
+    end
+    function settled!(i, j, r)
+        table_qq[i][j] = r[1]
+        r[3] && (ch.dens[i] = lcm(ch.dens[i], denominator(r[1])))
+        r[4] > 0 && (ch.need[i] = r[4])
+        ch.above[i] = r[2]
+        idx[i] = j - 1
+    end
+
+    if ntasks <= 1 || ndigits(M, base = 2) < 4000
+        for i in eachindex(table_zz)
+            for j in (idx[i]):-1:1
+                r = try1(i, j, ch.dens[i], true)
+                r === nothing && break
+                settled!(i, j, r)
+            end
+        end
+        return all(iszero, idx)
+    end
+
+    w = zeros(Int, length(table_zz))
+    for i in eachindex(table_zz)
+        j = idx[i]
+        j == 0 && continue
+        r = try1(i, j, ch.dens[i], true)
+        r === nothing && continue
+        settled!(i, j, r)
+        w[i] = ntasks
+    end
+    while any(>(0), w)
+        jobs = [(i, j) for i in eachindex(w) if w[i] > 0 for j in idx[i]:-1:max(1, idx[i] - w[i] + 1)]
+        out = Vector{Any}(undef, length(jobs))
+        d0 = copy(ch.dens)
+        Threads.@threads :dynamic for t in eachindex(jobs)
+            i, j = jobs[t]
+            out[t] = try1(i, j, d0[i], j == idx[i], false, _Work(M, T))
+        end
+        for t in eachindex(jobs)
+            i, j = jobs[t]
+            (w[i] > 0 && j == idx[i]) || continue
+            r = out[t] === nothing ? try1(i, j, ch.dens[i], true, false) : out[t]
+            r === nothing ? (w[i] = 0) : settled!(i, j, r)
+        end
+        for i in eachindex(w)
+            w[i] > 0 && (w[i] = idx[i] == 0 ? 0 : 2 * w[i])
+        end
+    end
+    all(iszero, idx)
+end
+
+end

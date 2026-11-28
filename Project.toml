@@ -1,0 +1,14 @@
+name = "RationalReconstruction"
+uuid = "ea5ef25d-ad27-44af-b35f-4bbb82caf202"
+authors = ["Fabrice Rouillier <Fabrice.Rouillier@inria.fr>"]
+version = "0.1.0"
+
+[compat]
+julia = "1.10"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+
+[targets]
+test = ["Test", "Random"]
