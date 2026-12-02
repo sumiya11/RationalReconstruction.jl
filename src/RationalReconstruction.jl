@@ -89,6 +89,18 @@ function crt!(buf::BigInt, M::BigInt, mults::Vector{BigInt}, rems, tmp1::BigInt 
     buf
 end
 
+const _COF = Int128(1) << 62
+# floor(x / y), by subtraction for the small quotients, the most frequent ones
+@inline function _quo(x::Int128, y::Int128)
+    if x >= 0 && y > 0
+        x < y && return Int128(0)
+        x < 2y && return Int128(1)
+        x < 3y && return Int128(2)
+        x < 4y && return Int128(3)
+    end
+    fld(x, y)
+end
+
 """
     mqrr(M, v, T) -> ((r, t), (r', t')) or nothing
 
@@ -105,21 +117,23 @@ function mqrr(M::BigInt, v::BigInt, T::Int)
     first = nothing
     best, bn, bd = BigInt(0), BigInt(), BigInt()
     while !iszero(r1)
-        # Lehmer (Knuth, algorithm L): the quotients of the 62 leading bits, as long as they are
-        # those of the numbers, applied at once; a quotient of at least 2^T ends the run, its
-        # step is made below in full
+        # Lehmer (Knuth, algorithm L) on the 125 leading bits: the quotients, as long as they are
+        # those of the numbers and the cofactors stay below 2^62, applied at once; a quotient of
+        # at least 2^T ends the run, its step is made below in full
         n0 = Int(G.sizeinbase(r0, 2))
-        if n0 > 128 && n0 - Int(G.sizeinbase(r1, 2)) < 31
-            sh = n0 - 62
+        if n0 > 256 && n0 - Int(G.sizeinbase(r1, 2)) < 62
+            sh = n0 - 125
             G.fdiv_q_2exp!(w, r0, sh); a = Int128(w)
             G.fdiv_q_2exp!(w, r1, sh); b = Int128(w)
             A, B, C, D = Int128(1), Int128(0), Int128(0), Int128(1)
             while b + C != 0 && b + D != 0
-                q1 = fld(a + A, b + C)
-                q1 == fld(a + B, b + D) || break
-                (T < 62 && q1 >= Int128(1) << T) && break
-                A, C = C, A - q1 * C
-                B, D = D, B - q1 * D
+                q1 = _quo(a + A, b + C)
+                q1 == _quo(a + B, b + D) || break
+                (T < 125 && q1 >= Int128(1) << T) && break
+                C2, D2 = A - q1 * C, B - q1 * D
+                (abs(C2) > _COF || abs(D2) > _COF) && break
+                A, C = C, C2
+                B, D = D, D2
                 a, b = b, a - q1 * b
             end
             if B != 0
