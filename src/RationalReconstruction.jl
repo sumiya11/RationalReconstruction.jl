@@ -14,6 +14,7 @@ reduces to its image modulo a witness prime left out of the lift.
 module RationalReconstruction
 
 export Chains, crt_precompute, crt!, mqrr, reconstruct, fits, crt_and_ratrec!, settled, reopen!,
+       Frac, integers!,
        lift, LiftResult
 
 const G = Base.GMP.MPZ
@@ -36,9 +37,141 @@ struct Chains
     ntop::Vector{Int}
     nbot::Vector{Int}
     failbot::Vector{Int}
+    over::Vector{Vector{BigInt}}
+    # Garner's conversion over the moduli seen, all below 2^32: per modulus p_t, the products
+    # p_1⋯p_l mod p_t for l < t and the inverse of p_1⋯p_{t−1} mod p_t
+    gmods::Vector{UInt64}
+    grows::Vector{Vector{UInt64}}
+    ginv::Vector{UInt64}
+    # per vector, its chain's residues at those moduli, the chain they are of, and whether none is 0
+    lres::Vector{Vector{UInt64}}
+    lfor::Vector{BigInt}
+    lunit::BitVector
 end
 Chains(n::Integer) = Chains(ones(BigInt, n), falses(n), zeros(Int, n), falses(n), ones(Int, n),
-                            zeros(Int, n), zeros(Int, n), zeros(Int, n))
+                            zeros(Int, n), zeros(Int, n), zeros(Int, n), [BigInt[] for _ in 1:n],
+                            UInt64[], Vector{UInt64}[], UInt64[], [UInt64[] for _ in 1:n],
+                            [BigInt(0) for _ in 1:n], falses(n))
+
+# Garner's constants extended to `moduli`, which extend those seen (else taken afresh): false
+# where a modulus is not below 2^32
+function _garner!(ch::Chains, moduli)
+    k = length(ch.gmods)
+    if k > length(moduli) || any(t -> ch.gmods[t] != moduli[t], 1:k)
+        empty!(ch.gmods); empty!(ch.grows); empty!(ch.ginv)
+        foreach(empty!, ch.lres)
+    end
+    for t in (length(ch.gmods)+1):length(moduli)
+        p = UInt64(moduli[t])
+        p < UInt64(1) << 32 || return false
+        row = Vector{UInt64}(undef, t - 1)
+        m = UInt64(1)
+        for l in 1:(t-1)
+            row[l] = m
+            m = m * (ch.gmods[l] % p) % p
+        end
+        push!(ch.gmods, p); push!(ch.grows, row); push!(ch.ginv, UInt64(invmod(m, p)))
+    end
+    true
+end
+
+# The residues of L, vector i's chain, at the first K moduli, extended or taken afresh as needed;
+# nothing where one is 0
+function _lres!(ch::Chains, i, L::BigInt, K)
+    r = ch.lres[i]
+    if ch.lfor[i] !== L
+        empty!(r); ch.lfor[i] = L; ch.lunit[i] = true
+    end
+    for t in (length(r)+1):K
+        x = _fdiv_ui(L, ch.gmods[t])
+        push!(r, x)
+        iszero(x) && (ch.lunit[i] = false)
+    end
+    ch.lunit[i] ? r : nothing
+end
+
+# Garner's mixed radix digits of v ≡ img(t)·Lr[t] mod p_t, t ≤ K, into d, ended at the first
+# digit 0 or p_t − 1 below the top (grobx, q-attempt-time.4): (1, n) where v is the value of
+# the n digits before it, (2, n) where −v − 1 is that of their complements p − 1 − d, (0, K)
+# where no digit ends it and the top is neither
+function _gsmall!(d::Vector{UInt64}, ch::Chains, img::F, Lr, K) where {F}
+    length(d) < K && resize!(d, K)
+    P = ch.gmods
+    @inbounds for t in 1:K
+        p = P[t]
+        x = UInt64(img(t)) % p * Lr[t] % p
+        acc = UInt128(0)
+        row = ch.grows[t]
+        for l in 1:(t-1)
+            acc += UInt128(d[l]) * row[l]
+        end
+        s = UInt64(acc % p)
+        dt = (x + p - s) % p * ch.ginv[t] % p
+        if dt == 0 || dt == p - 1
+            t < K && return (dt == 0 ? 1 : 2, t - 1)
+            return (dt == 0 ? 1 : 2, K - 1)
+        end
+        d[t] = dt
+    end
+    (0, K)
+end
+
+# v = the value of the first n digits of d over the moduli P, or minus one more than that of their
+# complements where `high`: Horner's rule on 64-bit limbs in `limbs`, imported into v at once
+function _gvalue!(v::BigInt, limbs::Vector{UInt64}, d, P, n, high::Bool)
+    len = 0
+    @inbounds for l in n:-1:1
+        p = P[l]
+        carry = UInt128(high ? p - 1 - d[l] : d[l])
+        for k in 1:len
+            t = UInt128(limbs[k]) * p + carry
+            limbs[k] = t % UInt64
+            carry = t >> 64
+        end
+        if carry != 0
+            len += 1
+            len > length(limbs) && resize!(limbs, 2len)
+            limbs[len] = carry % UInt64
+        end
+    end
+    ccall((:__gmpz_import, Base.GMP.libgmp), Cvoid,
+          (Ref{BigInt}, Csize_t, Cint, Csize_t, Cint, Csize_t, Ptr{UInt64}), v, len, -1, 8, 0, 0, limbs)
+    high && (G.add_ui!(v, v, 1); G.neg!(v, v))
+    v
+end
+
+"""
+    Frac(num, den)
+
+The rational num/den, den > 0, not in lowest terms: what `accept` is given by
+`crt_and_ratrec!(...; integers = true)`.
+"""
+struct Frac
+    num::BigInt
+    den::BigInt
+end
+
+"""
+    integers!(table_zz, ch) -> dens
+
+After `crt_and_ratrec!(...; integers = true)` has settled every coefficient: the
+coefficients of vector i become the integers table_zz[i][j] over one denominator
+dens[i], the vector's chain (grobx, q-rational-time.6: the numerators times the
+last denominator over their own).
+"""
+function integers!(table_zz::Vector{Vector{BigInt}}, ch::Chains)
+    for i in eachindex(table_zz)
+        L = ch.dens[i]
+        quo = IdDict{BigInt,BigInt}()
+        for j in eachindex(table_zz[i])
+            o = ch.over[i][j]
+            o === L && continue
+            q = get!(() -> (x = BigInt(); _divexact!(x, L, o)), quo, o)
+            isone(q) || G.mul!(table_zz[i][j], table_zz[i][j], q)
+        end
+    end
+    copy(ch.dens)
+end
 
 """
     settled(ch, idx, i, n) -> indices
@@ -266,9 +399,12 @@ struct _Work
     half::BigInt
     small::BigInt
     mq::_MQ
+    d::Vector{UInt64}
+    limbs::Vector{UInt64}
 end
 _Work(M::BigInt, T::Int) = _Work(BigInt(), BigInt(), BigInt(), BigInt(), BigInt(), BigInt(), M >> 1,
-                                 (M - 1) >> (T + 1), _MQ())
+                                 (M - 1) >> (T + 1), _MQ(), UInt64[],
+                                 zeros(UInt64, 8))
 
 # x = a / b where b divides a (GMP's mpz_divexact)
 _divexact!(x::BigInt, a::BigInt, b::BigInt) =
@@ -284,7 +420,10 @@ function _over(s::BigInt, L::BigInt, g::BigInt = BigInt())
     Base.unsafe_rational(n, d)
 end
 
-function _reconstruct(u::BigInt, L::BigInt, M::BigInt, T::Int, accept, w::_Work; full::Bool = true)
+# With `integers`, the rational is given to `accept` as a Frac on the buffers of w, not in lowest
+# terms: s/L, or (sign t)·r/(|t|·L) for MQRR's r/t (grobx, q-rational-time.4)
+function _reconstruct(u::BigInt, L::BigInt, M::BigInt, T::Int, accept, w::_Work; full::Bool = true,
+                      integers::Bool = false)
     v, s = w.v, w.s
     if isone(L)
         G.set!(v, u)
@@ -294,7 +433,7 @@ function _reconstruct(u::BigInt, L::BigInt, M::BigInt, T::Int, accept, w::_Work;
     end
     G.cmp(v, w.half) > 0 ? G.sub!(s, v, M) : G.set!(s, v)
     if _cmpabs(s, w.small) <= 0
-        c = _over(s, L, w.g)
+        c = integers ? Frac(s, L) : _over(s, L, w.g)
         return accept(c) ? (c, true, 0, nothing) : nothing
     end
     (iszero(v) || !full) && return nothing
@@ -310,7 +449,7 @@ function _reconstruct(u::BigInt, L::BigInt, M::BigInt, T::Int, accept, w::_Work;
         isone(w.g) || continue
         tk < 0 ? G.neg!(b.x, rk) : G.set!(b.x, rk)
         G.mul!(b.y, tk, L); b.y < 0 && G.neg!(b.y, b.y)
-        c = _over(b.x, b.y, w.g)
+        c = integers ? Frac(b.x, b.y) : _over(b.x, b.y, w.g)
         accept(c) && return (c, false, Int(G.sizeinbase(rk, 2)) + Int(G.sizeinbase(tk, 2)) + T,
                              abs(tk))
     end
@@ -322,10 +461,12 @@ end
 
 Whether the rational `c` reduces to `z` modulo the prime `p`.
 """
-function fits(c::Rational{BigInt}, z, p)
+fits(c::Rational{BigInt}, z, p) = _fits(numerator(c), denominator(c), z, p)
+fits(c::Frac, z, p) = _fits(c.num, c.den, z, p)
+function _fits(n::BigInt, d::BigInt, z, p)
     q = UInt64(p)
-    dp = _fdiv_ui(denominator(c), q)
-    !iszero(dp) && _fdiv_ui(numerator(c), q) == UInt64(mod(UInt128(z) * UInt128(dp), q))
+    dp = _fdiv_ui(d, q)
+    !iszero(dp) && _fdiv_ui(n, q) == UInt64(mod(UInt128(z) * UInt128(dp), q))
 end
 
 """
@@ -354,9 +495,19 @@ function crt_and_ratrec!(
     idx::Vector{Int},
     ch::Chains,
     accept;
-    ntasks::Int = 1
+    ntasks::Int = 1,
+    integers::Bool = false
 )
     M, mults = crt_precompute(moduli)
+    K = length(moduli)
+    # the conversion in words, where every modulus is below 2^32 and above 2^(T+1)
+    gfast = integers && _garner!(ch, moduli) &&
+            all(p -> p > UInt64(1) << (threshold(M) + 1), ch.gmods)
+    if integers
+        for i in eachindex(table_zz)
+            length(ch.over[i]) == length(table_zz[i]) || (ch.over[i] = fill(ch.dens[i], length(table_zz[i])))
+        end
+    end
     T = threshold(M)
     Mbits = ndigits(M, base = 2)
     wk = _Work(M, T)
@@ -366,11 +517,21 @@ function crt_and_ratrec!(
     # coefficient j of vector i, its settled neighbour nb (0 if none), flag: the last one found
     # on this side was scaled by its neighbour; (rational, scaled by the neighbour, chain
     # changed, bits of MQRR) or nothing
-    function try1(i, j, chain, nb, flag, useneed = true, wk = wk, gl = glob)
+    function try1(i, j, chain, nb, flag, useneed = true, wk = wk, gl = glob, fast = gfast)
+        # first over the chain, in words: the images times the chain's residues, converted by
+        # Garner's digits to the first 0 or p − 1 (grobx, q-lift-growth-time.2, q-attempt-time.4)
+        if fast && (Lr = _lres!(ch, i, chain, K)) !== nothing
+            form, n = _gsmall!(wk.d, ch, t -> images[t][i][j], Lr, K)
+            if form != 0
+                # into the coefficient's own number, which keeps it where it fits
+                c = Frac(_gvalue!(table_zz[i][j], wk.limbs, wk.d, ch.gmods, n, form == 2), chain)
+                accept(i, j, c) && return (c, 1, false, 0, nothing)
+            end
+        end
         u = table_zz[i][j]
         crt!(u, M, mults, (images[k][i][j] for k in eachindex(images)), wk.t1, wk.t2)
         acc = c -> accept(i, j, c)
-        da = nb > 0 ? denominator(table_qq[i][nb]) : chain
+        da = nb == 0 ? chain : integers ? ch.over[i][nb] : denominator(table_qq[i][nb])
         # the chain of the vector before, a guess where the vectors share their denominators
         dg = i > 1 ? ch.dens[i-1] : chain
         a_new, g_new = da != chain, dg != chain && dg != da
@@ -382,28 +543,65 @@ function crt_and_ratrec!(
             k == 3 && !g_new && continue
             k == 4 && !G_new && continue
             L = k == 1 ? chain : k == 2 ? da : k == 3 ? dg : gl
-            r = _reconstruct(u, L, M, T, acc, wk; full = full)
+            r = _reconstruct(u, L, M, T, acc, wk; full = full, integers = integers)
             r === nothing && continue
+            # the Frac is taken off the buffers of wk
+            c = integers ? Frac(G.set(r[1].num), k == 1 && r[2] ? L : G.set(r[1].den)) : r[1]
             # the chain is unchanged where the rational was read as a small integer over it; over
             # the chain L, MQRR's n'/f gives the next chain L·f, the lcm of L and the rational's
             # denominator (grobx, q-attempt-time.1)
-            return (r[1], k == 2, !(k == 1 && r[2]), r[3], k == 1 ? r[4] : nothing)
+            return (c, k, !(k == 1 && r[2]), r[3], k == 1 ? r[4] : nothing)
         end
         nothing
     end
     function settled!(i, j, r, top)
-        table_qq[i][j] = r[1]
-        if r[3]
-            ch.dens[i] = r[5] === nothing ? lcm(ch.dens[i], denominator(r[1])) : ch.dens[i] * r[5]
-            glob = lcm(glob, ch.dens[i])
+        if integers
+            c, L = r[1], ch.dens[i]
+            if r[5] !== nothing || (r[2] == 1 && !r[3])
+                # over the chain, or MQRR's n'/f over it: n' over the next chain L·f
+                if r[3]
+                    ch.dens[i] = L * r[5]
+                    glob = lcm(glob, ch.dens[i])
+                    # the residues of L·f: those of L times f's (grobx, q-attempt-time.2)
+                    if gfast && ch.lfor[i] === L
+                        rs = ch.lres[i]
+                        for t in eachindex(rs)
+                            p = ch.gmods[t]
+                            rs[t] = rs[t] * _fdiv_ui(r[5], p) % p
+                            iszero(rs[t]) && (ch.lunit[i] = false)
+                        end
+                        ch.lfor[i] = ch.dens[i]
+                    end
+                end
+                table_zz[i][j] = c.num
+            else
+                # scaled by another denominator: n/d in lowest terms, over lcm(L, d)
+                g = gcd(c.num, c.den)
+                n, d = div(c.num, g), div(c.den, g)
+                q, rem = divrem(L, d)
+                if !iszero(rem)
+                    f = div(L, gcd(L, d))
+                    ch.dens[i] = f * d
+                    glob = lcm(glob, ch.dens[i])
+                    q = f
+                end
+                table_zz[i][j] = n * q
+            end
+            ch.over[i][j] = ch.dens[i]
+        else
+            table_qq[i][j] = r[1]
+            if r[3]
+                ch.dens[i] = r[5] === nothing ? lcm(ch.dens[i], denominator(r[1])) : ch.dens[i] * r[5]
+                glob = lcm(glob, ch.dens[i])
+            end
         end
         r[4] > 0 && (ch.need[i] = r[4])
         if top
-            ch.above[i] = r[2]
+            ch.above[i] = r[2] == 2
             idx[i] = j - 1
             ch.ntop[i] += 1
         else
-            ch.below[i] = r[2]
+            ch.below[i] = r[2] == 2
             ch.lo[i] = j + 1
             ch.nbot[i] += 1
         end
@@ -457,7 +655,8 @@ function crt_and_ratrec!(
         d0, g0 = copy(ch.dens), glob
         Threads.@threads :dynamic for t in eachindex(jobs)
             i, j = jobs[t]
-            out[t] = try1(i, j, d0[i], j == idx[i] ? topnb(i, j) : 0, ch.above[i], false, _Work(M, T), g0)
+            out[t] = try1(i, j, d0[i], j == idx[i] ? topnb(i, j) : 0, ch.above[i], false, _Work(M, T), g0,
+                          false)
         end
         for t in eachindex(jobs)
             i, j = jobs[t]

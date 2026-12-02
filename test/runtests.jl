@@ -12,7 +12,7 @@ end
 img(c, p) = mod(numerator(c) * invmod(denominator(c), p), p)
 
 # lifts `vecs`, adding `step` primes per round; the last prime of a round is the witness
-function lift_vecs(vecs; step = 4, ntasks = 1)
+function lift_vecs(vecs; step = 4, ntasks = 1, integers = false)
     ps = primes_below(2^28, 4000)
     qq = [zeros(Rational{BigInt}, length(v)) for v in vecs]
     zz = [[BigInt(0) for _ in v] for v in vecs]
@@ -24,8 +24,12 @@ function lift_vecs(vecs; step = 4, ntasks = 1)
         moduli = ps[1:used-1]; w = ps[used]
         images = [[[img(c, p) for c in v] for v in vecs] for p in moduli]
         wit = [[img(c, w) for c in v] for v in vecs]
-        ok = crt_and_ratrec!(qq, zz, images, moduli, idx, ch, (i, j, c) -> fits(c, wit[i][j], w); ntasks = ntasks)
-        ok && return qq, used
+        ok = crt_and_ratrec!(qq, zz, images, moduli, idx, ch, (i, j, c) -> fits(c, wit[i][j], w);
+                             ntasks = ntasks, integers = integers)
+        ok || continue
+        integers || return qq, used
+        dens = integers!(zz, ch)
+        return [[zz[i][j] // dens[i] for j in eachindex(zz[i])] for i in eachindex(zz)], used
     end
 end
 
@@ -54,6 +58,8 @@ end
                 [big(rand(rng, -10^9:10^9)) // big(1) for _ in 1:30]]
         qq, used = lift_vecs(vecs)
         @test qq == vecs
+        qi, ui = lift_vecs(vecs; integers = true)
+        @test qi == vecs
     end
     @testset "windows side by side" begin
         rng = MersenneTwister(2)
@@ -62,6 +68,8 @@ end
         q1, u1 = lift_vecs(vecs; step = 16)
         q4, u4 = lift_vecs(vecs; step = 16, ntasks = 4)
         @test q1 == vecs && q4 == vecs
+        qi, _ = lift_vecs(vecs; step = 16, ntasks = 4, integers = true)
+        @test qi == vecs
     end
     @testset "both ends, settled, reopen!" begin
         rng = MersenneTwister(3)
