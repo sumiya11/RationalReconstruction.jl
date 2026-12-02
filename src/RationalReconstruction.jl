@@ -110,18 +110,79 @@ the one just before the largest quotient. `nothing` where no quotient reaches
 2^T.
 """
 function mqrr(M::BigInt, v::BigInt, T::Int)
-    r0, r1, r = G.set(M), G.set(v), BigInt()
-    t0, t1, t = BigInt(0), BigInt(1), BigInt()
-    q, x, y, z, w = BigInt(), BigInt(), BigInt(), BigInt(), BigInt()
-    bound = big(1) << T
-    first = nothing
-    best, bn, bd = BigInt(0), BigInt(), BigInt()
+    b = _MQ()
+    k = _mqrr!(b, M, v, T)
+    k == 0 && return nothing
+    (G.set(b.fn), G.set(b.fd)), (G.set(b.bn), G.set(b.bd))
+end
+
+# The buffers of mqrr, and the state of a pass stopped at its first quotient of at least 2^T
+mutable struct _MQ
+    r0::BigInt; r1::BigInt; r::BigInt; t0::BigInt; t1::BigInt; t::BigInt
+    q::BigInt; x::BigInt; y::BigInt; z::BigInt; w::BigInt
+    best::BigInt; bn::BigInt; bd::BigInt; fn::BigInt; fd::BigInt
+    found::Bool
+end
+_MQ() = _MQ((BigInt() for _ in 1:16)..., false)
+
+# x = a, 0 <= a < 2^127
+function _set128!(x::BigInt, a::Int128)
+    G.set_ui!(x, UInt64(a >> 64))
+    G.mul_2exp!(x, x, 64)
+    G.add_ui!(x, x, UInt64(a & typemax(UInt64)))
+end
+
+# mqrr in the buffers b: the pair before the first quotient of at least 2^T in (b.fn, b.fd),
+# the one before the largest in (b.bn, b.bd); 0 where there is none, 1 where they are the
+# same pair, else 2
+function _mqrr!(bf::_MQ, M::BigInt, v::BigInt, T::Int)
+    _mqrr_start!(bf, M, v)
+    _mqrr_run!(bf, T, false)
+end
+
+function _mqrr_start!(bf::_MQ, M::BigInt, v::BigInt)
+    G.set!(bf.r0, M); G.set!(bf.r1, v); G.set_si!(bf.t0, 0); G.set_si!(bf.t1, 1)
+    G.set_si!(bf.best, 0)
+    bf.found = false
+end
+
+# The pass of the Euclidean algorithm from the state in bf: to its end, or, where `first`,
+# to just after the first quotient of at least 2^T, its pair in (bf.fn, bf.fd) (q-attempt-time.3
+# of grobx: the rational before the first such quotient is tried before the largest is sought).
+# 0 where the pass ended with no such quotient, 1 where the first and the largest give the
+# same pair, else 2; where it stopped at the first, 1.
+function _mqrr_run!(bf::_MQ, T::Int, first::Bool)
+    r0, r1, r = bf.r0, bf.r1, bf.r
+    t0, t1, t = bf.t0, bf.t1, bf.t
+    q, x, y, z, w = bf.q, bf.x, bf.y, bf.z, bf.w
+    stop = false
     while !iszero(r1)
         # Lehmer (Knuth, algorithm L) on the 125 leading bits: the quotients, as long as they are
         # those of the numbers and the cofactors stay below 2^62, applied at once; a quotient of
         # at least 2^T ends the run, its step is made below in full
         n0 = Int(G.sizeinbase(r0, 2))
-        if n0 > 256 && n0 - Int(G.sizeinbase(r1, 2)) < 62
+        if n0 <= 125
+            # below 2^125 the remainders are machine integers: exact steps, the cofactors of
+            # (t0, t1) applied once they reach 2^62
+            a, b = Int128(r0), Int128(r1)
+            A, B, C, D = Int128(1), Int128(0), Int128(0), Int128(1)
+            while b != 0
+                q1 = _quo(a, b)
+                (T < 125 && q1 >= Int128(1) << T) && break
+                C2, D2 = A - q1 * C, B - q1 * D
+                (abs(C2) > _COF || abs(D2) > _COF) && break
+                A, C = C, C2
+                B, D = D, D2
+                a, b = b, a - q1 * b
+            end
+            if B != 0
+                _set128!(r0, a); _set128!(r1, b)
+                G.mul_si!(x, t0, Int(A)); G.mul_si!(y, t1, Int(B)); G.add!(x, y)
+                G.mul_si!(z, t0, Int(C)); G.mul_si!(y, t1, Int(D)); G.add!(z, y)
+                t0, t1, x, z = x, z, t0, t1
+                continue
+            end
+        elseif n0 - Int(G.sizeinbase(r1, 2)) < 62
             sh = n0 - 125
             G.fdiv_q_2exp!(w, r0, sh); a = Int128(w)
             G.fdiv_q_2exp!(w, r1, sh); b = Int128(w)
@@ -148,16 +209,22 @@ function mqrr(M::BigInt, v::BigInt, T::Int)
             end
         end
         G.tdiv_qr!(q, r, r0, r1)
-        if G.cmp(q, bound) >= 0 && G.cmp(q, best) > 0
-            G.set!(best, q); G.set!(bn, r1); G.set!(bd, t1)
-            first === nothing && (first = (G.set(r1), G.set(t1)))
+        if Int(G.sizeinbase(q, 2)) > T && G.cmp(q, bf.best) > 0
+            G.set!(bf.best, q); G.set!(bf.bn, r1); G.set!(bf.bd, t1)
+            if !bf.found
+                G.set!(bf.fn, r1); G.set!(bf.fd, t1); bf.found = true
+                stop = first
+            end
         end
         G.mul!(t, q, t1); G.sub!(t, t0, t)
         r0, r1, r = r1, r, r0
         t0, t1, t = t1, t, t0
+        stop && break
     end
-    first === nothing && return nothing
-    first, (bn, bd)
+    bf.r0, bf.r1, bf.r, bf.t0, bf.t1, bf.t, bf.x, bf.z = r0, r1, r, t0, t1, t, x, z
+    stop && return 1
+    bf.found || return 0
+    G.cmp(bf.fn, bf.bn) == 0 && G.cmp(bf.fd, bf.bd) == 0 ? 1 : 2
 end
 
 """
@@ -167,7 +234,6 @@ MQRR's threshold for the modulus `M`: ⌈log₂ of the bit length of M⌉ + 10.
 """
 threshold(M::BigInt) = ceil(Int, log2(ndigits(M, base = 2))) + 10
 
-_as_rational(r::BigInt, t::BigInt) = isone(gcd(r, t)) ? (t < 0 ? -r : r) // abs(t) : nothing
 
 """
     reconstruct(u, L, M, T, accept) -> Rational{BigInt} or nothing
@@ -199,8 +265,10 @@ struct _Work
     t2::BigInt
     half::BigInt
     small::BigInt
+    mq::_MQ
 end
-_Work(M::BigInt, T::Int) = _Work(BigInt(), BigInt(), BigInt(), BigInt(), BigInt(), BigInt(), M >> 1, (M - 1) >> (T + 1))
+_Work(M::BigInt, T::Int) = _Work(BigInt(), BigInt(), BigInt(), BigInt(), BigInt(), BigInt(), M >> 1,
+                                 (M - 1) >> (T + 1), _MQ())
 
 # x = a / b where b divides a (GMP's mpz_divexact)
 _divexact!(x::BigInt, a::BigInt, b::BigInt) =
@@ -227,17 +295,24 @@ function _reconstruct(u::BigInt, L::BigInt, M::BigInt, T::Int, accept, w::_Work;
     G.cmp(v, w.half) > 0 ? G.sub!(s, v, M) : G.set!(s, v)
     if _cmpabs(s, w.small) <= 0
         c = _over(s, L, w.g)
-        return accept(c) ? (c, true, 0) : nothing
+        return accept(c) ? (c, true, 0, nothing) : nothing
     end
     (iszero(v) || !full) && return nothing
-    m = mqrr(M, v, T)
-    m === nothing && return nothing
-    for (k, (rk, tk)) in enumerate(m)
-        k == 2 && rk == m[1][1] && tk == m[1][2] && break
-        r = _as_rational(rk, tk)
-        r === nothing && continue
-        c = numerator(r) // (denominator(r) * L)
-        accept(c) && return (c, false, ndigits(rk, base = 2) + ndigits(tk, base = 2) + T)
+    b = w.mq
+    _mqrr_start!(b, M, v)
+    _mqrr_run!(b, T, true) == 0 && return nothing
+    for k in 1:2
+        # the largest quotient's pair, where the first one's does not fit and differs from it
+        k == 2 && _mqrr_run!(b, T, false) < 2 && break
+        rk, tk = k == 1 ? (b.fn, b.fd) : (b.bn, b.bd)
+        # rk/tk in lowest terms, over L: (sign tk)·rk / (|tk|·L), reduced by gcd(rk, L)
+        G.gcd!(w.g, rk, tk)
+        isone(w.g) || continue
+        tk < 0 ? G.neg!(b.x, rk) : G.set!(b.x, rk)
+        G.mul!(b.y, tk, L); b.y < 0 && G.neg!(b.y, b.y)
+        c = _over(b.x, b.y, w.g)
+        accept(c) && return (c, false, Int(G.sizeinbase(rk, 2)) + Int(G.sizeinbase(tk, 2)) + T,
+                             abs(tk))
     end
     nothing
 end
@@ -309,14 +384,19 @@ function crt_and_ratrec!(
             L = k == 1 ? chain : k == 2 ? da : k == 3 ? dg : gl
             r = _reconstruct(u, L, M, T, acc, wk; full = full)
             r === nothing && continue
-            # the chain is unchanged where the rational was read as a small integer over it
-            return (r[1], k == 2, !(k == 1 && r[2]), r[3])
+            # the chain is unchanged where the rational was read as a small integer over it; over
+            # the chain L, MQRR's n'/f gives the next chain L·f, the lcm of L and the rational's
+            # denominator (grobx, q-attempt-time.1)
+            return (r[1], k == 2, !(k == 1 && r[2]), r[3], k == 1 ? r[4] : nothing)
         end
         nothing
     end
     function settled!(i, j, r, top)
         table_qq[i][j] = r[1]
-        r[3] && (ch.dens[i] = lcm(ch.dens[i], denominator(r[1])); glob = lcm(glob, ch.dens[i]))
+        if r[3]
+            ch.dens[i] = r[5] === nothing ? lcm(ch.dens[i], denominator(r[1])) : ch.dens[i] * r[5]
+            glob = lcm(glob, ch.dens[i])
+        end
         r[4] > 0 && (ch.need[i] = r[4])
         if top
             ch.above[i] = r[2]
@@ -346,6 +426,9 @@ function crt_and_ratrec!(
     end
 
     if ntasks <= 1 || Mbits < 4000
+        # the attempt ends at the first vector that stays open: the later ones, as a rule
+        # larger, wait for more moduli (grobx, q-combine-threads.2: an attempt ends after the
+        # first group that holds an element it did not keep)
         for i in eachindex(table_zz)
             while isopen(i)
                 j = idx[i]
@@ -354,6 +437,7 @@ function crt_and_ratrec!(
                 settled!(i, j, r, true)
             end
             bottom!(i)
+            isopen(i) && return false
         end
         return all(iszero, idx)
     end
