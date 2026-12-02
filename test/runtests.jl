@@ -21,6 +21,7 @@ function lift_vecs(vecs; step = 4, ntasks = 1, integers = false)
     used = 0
     while true
         used += step
+        used < 2 && continue
         moduli = ps[1:used-1]; w = ps[used]
         images = [[[img(c, p) for c in v] for v in vecs] for p in moduli]
         wit = [[img(c, w) for c in v] for v in vecs]
@@ -61,7 +62,7 @@ end
         qi, ui = lift_vecs(vecs; integers = true)
         @test qi == vecs
     end
-    @testset "windows side by side" begin
+    @testset "vectors side by side" begin
         rng = MersenneTwister(2)
         L = big(rand(rng, 1:big(10)^600))
         vecs = [[big(rand(rng, -big(10)^1500:big(10)^1500)) // L for _ in 1:60] for _ in 1:3]
@@ -71,10 +72,10 @@ end
         qi, _ = lift_vecs(vecs; step = 16, ntasks = 4, integers = true)
         @test qi == vecs
     end
-    @testset "windows, chain growing within a window" begin
+    @testset "side by side, chains growing" begin
         rng = MersenneTwister(4)
         # from the top, each coefficient brings a new factor to the denominator; all of a size,
-        # they settle together, by whole windows
+        # they settle together
         n = 40
         fs = [big(rand(rng, big(10)^20:big(10)^21)) for _ in 1:n]
         v = [big(rand(rng, big(10)^(300 + 21 * (j - 1)):big(10)^(301 + 21 * (j - 1)))) //
@@ -82,6 +83,16 @@ end
         for integers in (false, true)
             q, _ = lift_vecs([v, v]; step = 16, ntasks = 4, integers = integers)
             @test q == [v, v]
+        end
+    end
+    @testset "side by side, many vectors, a prime per round" begin
+        rng = MersenneTwister(5)
+        L = big(rand(rng, big(10)^20:big(10)^21))
+        vecs = [[big(rand(rng, -big(10)^(60 + 3i):big(10)^(60 + 3i))) // (L * big(rand(rng, 1:10^3)))
+                 for _ in 1:20] for i in 1:30]
+        for integers in (false, true)
+            q, _ = lift_vecs(vecs; step = 1, ntasks = 2, integers = integers)
+            @test q == vecs
         end
     end
     @testset "both ends, settled, reopen!" begin

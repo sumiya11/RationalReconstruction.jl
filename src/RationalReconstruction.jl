@@ -28,11 +28,12 @@ the top (from the bottom) was scaled by the denominator of its neighbour, and
 `lo`, the first coefficient still open from the bottom, how many coefficients each
 side has given, and the bits of the modulus at the last failure from the bottom.
 """
+# the flags are Vector{Bool}, not BitVector: vectors lifted side by side write their own entries
 struct Chains
     dens::Vector{BigInt}
-    above::BitVector
+    above::Vector{Bool}
     need::Vector{Int}
-    below::BitVector
+    below::Vector{Bool}
     lo::Vector{Int}
     ntop::Vector{Int}
     nbot::Vector{Int}
@@ -46,12 +47,12 @@ struct Chains
     # per vector, its chain's residues at those moduli, the chain they are of, and whether none is 0
     lres::Vector{Vector{UInt64}}
     lfor::Vector{BigInt}
-    lunit::BitVector
+    lunit::Vector{Bool}
 end
-Chains(n::Integer) = Chains(ones(BigInt, n), falses(n), zeros(Int, n), falses(n), ones(Int, n),
+Chains(n::Integer) = Chains(ones(BigInt, n), fill(false, n), zeros(Int, n), fill(false, n), ones(Int, n),
                             zeros(Int, n), zeros(Int, n), zeros(Int, n), [BigInt[] for _ in 1:n],
                             UInt64[], Vector{UInt64}[], UInt64[], [UInt64[] for _ in 1:n],
-                            [BigInt(0) for _ in 1:n], falses(n))
+                            [BigInt(0) for _ in 1:n], fill(false, n))
 
 # Garner's constants extended to `moduli`, which extend those seen (else taken afresh): false
 # where a modulus is not below 2^32
@@ -484,9 +485,9 @@ call to the next. Returns whether every coefficient is settled.
 
 Each coefficient is tried scaled by the chain of its vector, by the denominator
 of its settled neighbour, by the chain of the vector before, and by the lcm of
-all the chains. With `ntasks > 1` and a modulus of at least 4000 bits, the top
-of each vector is tried by windows of coefficients side by side, from `ntasks`
-on and doubled while every coefficient settles; then the bottom, one by one.
+all the chains. The attempt ends at the first vector that stays open; with
+`ntasks > 1` the vectors are lifted side by side, taken in order, none beyond
+the first that stays open (grobx's groups).
 """
 function crt_and_ratrec!(
     table_qq::Vector{Vector{Rational{BigInt}}},
@@ -518,7 +519,7 @@ function crt_and_ratrec!(
     # coefficient j of vector i, its settled neighbour nb (0 if none), flag: the last one found
     # on this side was scaled by its neighbour; (rational, scaled by the neighbour, chain
     # changed, bits of MQRR) or nothing
-    function try1(i, j, chain, nb, flag, useneed = true, wk = wk, gl = glob, fast = gfast)
+    function try1(i, j, chain, nb, flag, wk = wk, gl = glob, dp = ch.dens, fast = gfast)
         # first over the chain, in words: the images times the chain's residues, converted by
         # Garner's digits to the first 0 or p − 1 (grobx, q-lift-growth-time.2, q-attempt-time.4)
         if fast && (Lr = _lres!(ch, i, chain, K)) !== nothing
@@ -534,11 +535,11 @@ function crt_and_ratrec!(
         acc = c -> accept(i, j, c)
         da = nb == 0 ? chain : integers ? ch.over[i][nb] : denominator(table_qq[i][nb])
         # the chain of the vector before, a guess where the vectors share their denominators
-        dg = i > 1 ? ch.dens[i-1] : chain
+        dg = i > 1 ? dp[i-1] : chain
         a_new, g_new = da != chain, dg != chain && dg != da
         G_new = gl != chain && gl != da && gl != dg
         # MQRR only where the modulus may be as large as the last MQRR of the vector needed
-        full = !useneed || Mbits >= ch.need[i]
+        full = Mbits >= ch.need[i]
         for k in (flag && a_new ? (2, 1, 3, 4) : (1, 2, 3, 4))
             k == 2 && !a_new && continue
             k == 3 && !g_new && continue
@@ -555,14 +556,15 @@ function crt_and_ratrec!(
         end
         nothing
     end
-    function settled!(i, j, r, top)
+    # ser: the lcm of the chains kept up to date (not where vectors are settled side by side)
+    function settled!(i, j, r, top, ser = true)
         if integers
             c, L = r[1], ch.dens[i]
             if r[5] !== nothing || (r[2] == 1 && !r[3])
                 # over the chain, or MQRR's n'/f over it: n' over the next chain L·f
                 if r[3]
                     ch.dens[i] = L * r[5]
-                    glob = lcm(glob, ch.dens[i])
+                    ser && (glob = lcm(glob, ch.dens[i]))
                     # the residues of L·f: those of L times f's (grobx, q-attempt-time.2)
                     if gfast && ch.lfor[i] === L
                         rs = ch.lres[i]
@@ -583,7 +585,7 @@ function crt_and_ratrec!(
                 if !iszero(rem)
                     f = div(L, gcd(L, d))
                     ch.dens[i] = f * d
-                    glob = lcm(glob, ch.dens[i])
+                    ser && (glob = lcm(glob, ch.dens[i]))
                     q = f
                 end
                 table_zz[i][j] = n * q
@@ -593,7 +595,7 @@ function crt_and_ratrec!(
             table_qq[i][j] = r[1]
             if r[3]
                 ch.dens[i] = r[5] === nothing ? lcm(ch.dens[i], denominator(r[1])) : ch.dens[i] * r[5]
-                glob = lcm(glob, ch.dens[i])
+                ser && (glob = lcm(glob, ch.dens[i]))
             end
         end
         r[4] > 0 && (ch.need[i] = r[4])
@@ -612,65 +614,55 @@ function crt_and_ratrec!(
         end
     end
     topnb(i, j) = j < length(table_qq[i]) ? j + 1 : 0
+    # from the top, one by one, while it settles
+    function top!(i, wk = wk, gl = glob, dp = ch.dens, ser = true)
+        while isopen(i)
+            j = idx[i]
+            r = try1(i, j, ch.dens[i], topnb(i, j), ch.above[i], wk, gl, dp)
+            r === nothing && return
+            settled!(i, j, r, true, ser)
+        end
+    end
     # from the bottom, one by one, while it settles; where the top has given more, the bottom is
     # tried again only once the modulus has grown by a quarter since its last failure
-    function bottom!(i)
+    function bottom!(i, wk = wk, gl = glob, dp = ch.dens, ser = true)
         ch.ntop[i] > ch.nbot[i] && 4 * Mbits < 5 * ch.failbot[i] && return
         while isopen(i)
             j = ch.lo[i]
-            r = try1(i, j, ch.dens[i], j > 1 ? j - 1 : 0, ch.below[i])
+            r = try1(i, j, ch.dens[i], j > 1 ? j - 1 : 0, ch.below[i], wk, gl, dp)
             r === nothing && (ch.failbot[i] = Mbits; return)
-            settled!(i, j, r, false)
-        end
-    end
-
-    # from the top: one by one, or with ntasks > 1 by windows of coefficients tried side by side
-    # over the chain as it was, doubled while every coefficient settles; a result is kept only
-    # where the chain has not grown since, else the coefficient is tried again
-    par = ntasks > 1 && Mbits >= 4000
-    wks = par ? [_Work(M, T) for _ in 1:ntasks] : _Work[]
-    function top!(i)
-        w = 1
-        while isopen(i)
-            if !par || w == 1
-                j = idx[i]
-                r = try1(i, j, ch.dens[i], topnb(i, j), ch.above[i])
-                r === nothing && return
-                settled!(i, j, r, true)
-                par && (w = ntasks)
-                continue
-            end
-            js = idx[i]:-1:max(ch.lo[i], idx[i] - w + 1)
-            d0, g0, above = ch.dens[i], glob, ch.above[i]
-            # the chain's residues computed here, the tasks only read them
-            fast = gfast && _lres!(ch, i, d0, K) !== nothing
-            out = Vector{Any}(undef, length(js))
-            parts = Iterators.partition(eachindex(js), cld(length(js), ntasks))
-            @sync for (b, ts) in enumerate(parts)
-                Threads.@spawn for t in ts
-                    j = js[t]
-                    out[t] = try1(i, j, d0, t == 1 ? topnb(i, j) : 0, above, true, wks[b], g0, fast)
-                end
-            end
-            for t in eachindex(js)
-                j = js[t]
-                isopen(i) && j == idx[i] || break
-                r = out[t] === nothing || ch.dens[i] != d0 ?
-                    try1(i, j, ch.dens[i], topnb(i, j), ch.above[i]) : out[t]
-                r === nothing && return
-                settled!(i, j, r, true)
-            end
-            w *= 2
+            settled!(i, j, r, false, ser)
         end
     end
 
     # the attempt ends at the first vector that stays open: the later ones, as a rule larger,
     # wait for more moduli (grobx, q-combine-threads.2: an attempt ends after the first group
     # that holds an element it did not keep)
-    for i in eachindex(table_zz)
-        top!(i)
-        bottom!(i)
-        isopen(i) && return false
+    # (nvec, not n: try1 assigns its own n, which would be this one)
+    nvec = length(table_zz)
+    if ntasks <= 1 || count(isopen, 1:nvec) < 2
+        for i in 1:nvec
+            top!(i)
+            bottom!(i)
+            isopen(i) && return false
+        end
+        return all(iszero, idx)
+    end
+    # with ntasks > 1, the vectors side by side, taken in order by tasks with their own buffers;
+    # none is taken beyond the first that stays open. What vectors share is read as it was at the
+    # start: the chains (the vector before's guesses) and their lcm
+    dp, g0 = copy(ch.dens), glob
+    next, first_open = Threads.Atomic{Int}(1), Threads.Atomic{Int}(nvec + 1)
+    @sync for _ in 1:ntasks
+        Threads.@spawn begin
+            w = _Work(M, T)
+            while (i = Threads.atomic_add!(next, 1)) <= nvec && i < first_open[]
+                isopen(i) || continue
+                top!(i, w, g0, dp, false)
+                bottom!(i, w, g0, dp, false)
+                isopen(i) && Threads.atomic_min!(first_open, i)
+            end
+        end
     end
     all(iszero, idx)
 end

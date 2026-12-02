@@ -10,12 +10,16 @@ import Primes
 
 `qq` the lifted vectors, `primes` the primes whose images were used (the
 learn prime first), `trace` what `learn` returned, `shape` the shape lifted.
+With `integers = true`: `zz` the integers over one denominator per vector,
+`dens` (see `integers!`), and `qq[i][j] = zz[i][j] // 1`; else both empty.
 """
 struct LiftResult{T}
     qq::Vector{Vector{Rational{BigInt}}}
     primes::Vector{UInt64}
     trace::T
     shape::Any
+    zz::Vector{Vector{BigInt}}
+    dens::Vector{BigInt}
 end
 
 # the smallest multiple of n that is at least x
@@ -31,7 +35,7 @@ _below(p) = UInt64(Primes.prevprime(p - 1))
 - `apply(trace, ps) -> images`: one image (or `nothing`, a bad prime) per prime
   of the block `ps`, `length(ps) == block`;
 - `check(qq, p) -> Bool`: the final check of the lifted vectors, `p` the last
-  prime used.
+  prime used; where it fails, every vector is opened again and the loop goes on.
 
 Keywords:
 - `bits = 28`: the primes are taken downwards from `2^bits - 1`, the learn
@@ -53,21 +57,26 @@ Keywords:
 - `relearn = 0.5`: a turn whose images have another shape than the learnt one
   in a larger proportion starts again with a learn at the next prime;
 - `maxprimes = typemax(Int)`: an error is raised beyond this many primes;
+- `integers = false`: the vectors lifted as integers over one denominator each
+  (`crt_and_ratrec!(...; integers = true)`, then `integers!`);
 - `log = (event, x) -> nothing`: called with `:bad` (a prime), `:turn` (primes
-  used), `:check` and `:ok`.
+  used), `:check`, `:fail` (the check failed) and `:ok`.
 """
 function lift(learn, apply, check = (qq, p) -> true;
               bits::Integer = 28, block::Integer = 1, threads::Integer = 1,
               turn = n -> max(n ÷ 10, 2), witness = nothing, each::Bool = false,
               recheck::Bool = false, copytrace = deepcopy, maxlearn::Integer = 3,
-              relearn::Real = 0.5, maxprimes::Integer = typemax(Int), log = (event, x) -> nothing)
+              relearn::Real = 0.5, maxprimes::Integer = typemax(Int), integers::Bool = false,
+              log = (event, x) -> nothing)
+    integers && recheck &&
+        throw(ArgumentError("lift: recheck reads the rationals, not kept with integers"))
     src = UInt64(2)^bits
     while true
         L = _learn(learn, src, maxlearn)
         L === nothing && return nothing
         p0, trace, img0, src = L
         r = _lift_from(p0, trace, img0, src, apply, check, block, threads, turn, witness,
-                       each, recheck, copytrace, relearn, maxprimes, log)
+                       each, recheck, copytrace, relearn, maxprimes, integers, log)
         r isa LiftResult && return r
         src = r     # relearn: the learn prime was unlucky
     end
@@ -116,7 +125,7 @@ function _primes!(src, n)
 end
 
 function _lift_from(p0, trace, img0, src, apply, check, block, threads, turn, witness, each,
-                    recheck, copytrace, relearn, maxprimes, log)
+                    recheck, copytrace, relearn, maxprimes, integers, log)
     shape0, v0 = img0
     used, images = UInt64[p0], Any[v0]
     qq = [Vector{Rational{BigInt}}(undef, length(v)) for v in v0]
@@ -124,7 +133,7 @@ function _lift_from(p0, trace, img0, src, apply, check, block, threads, turn, wi
     idx = [length(v) for v in v0]
     if all(iszero, idx)
         check(qq, p0) || error("lift: the check of the lifted vectors failed")
-        return LiftResult(qq, used, trace, shape0)
+        return LiftResult(qq, used, trace, shape0, Vector{BigInt}[], BigInt[])
     end
     traces = threads > 1 ? map(fetch, [Threads.@spawn(copytrace(trace)) for _ in 1:threads]) : [trace]
     align = block * length(traces)
@@ -157,24 +166,36 @@ function _lift_from(p0, trace, img0, src, apply, check, block, threads, turn, wi
             for k in good
                 push!(used, ps[k]); push!(images, out[k][2])
             end
-            done = _try!(qq, zz, images, used, idx, ch, witness, recheck, length(traces))
+            done = _try!(qq, zz, images, used, idx, ch, witness, recheck, length(traces), integers)
         else
             wits = each ? good : (isempty(good) ? Int[] : [good[end]])
             for k in good
                 if k in wits
                     done = _try!(qq, zz, images, used, idx, ch, (ps[k], out[k][2]), recheck,
-                                 length(traces))
+                                 length(traces), integers)
                     done && break
                 end
                 push!(used, ps[k]); push!(images, out[k][2])
             end
         end
         if done
-            pipelined && (stop[] = true; wait(cur))
             log(:check, nothing)
-            check(qq, used[end]) || error("lift: the check of the lifted vectors failed")
-            log(:ok, nothing)
-            return LiftResult(qq, used, trace, shape0)
+            dens = integers ? integers!(zz, ch) : BigInt[]
+            if integers
+                for i in eachindex(zz), j in eachindex(zz[i])
+                    qq[i][j] = Base.unsafe_rational(zz[i][j], BigInt(1))
+                end
+            end
+            if check(qq, used[end])
+                pipelined && (stop[] = true; wait(cur))
+                log(:ok, nothing)
+                return LiftResult(qq, used, trace, shape0, integers ? zz : Vector{BigInt}[], dens)
+            end
+            # every vector opened again, lifted afresh with the next turns
+            log(:fail, nothing)
+            idx .= length.(zz)
+            zz = [[BigInt(0) for _ in v] for v in v0]
+            ch = Chains(length(v0))
         end
         if length(used) > maxprimes
             pipelined && (stop[] = true; wait(cur))
@@ -187,13 +208,14 @@ end
 
 # one reconstruction modulo the primes `used`, the coefficients kept where they reduce to the
 # values of the witness (p, w)
-function _try!(qq, zz, images, used, idx, ch, (p, w), recheck, ntasks)
+function _try!(qq, zz, images, used, idx, ch, (p, w), recheck, ntasks, integers = false)
     if recheck
         for i in eachindex(qq)
             n = length(qq[i])
             all(j -> fits(qq[i][j], w[i][j], p), settled(ch, idx, i, n)) || reopen!(ch, idx, i, n)
         end
     end
-    crt_and_ratrec!(qq, zz, images, used, idx, ch, (i, j, c) -> fits(c, w[i][j], p);
-                       ntasks = ntasks)
+    # the images in a vector of their own type, not Any: the inner loops are then compiled for it
+    crt_and_ratrec!(qq, zz, identity.(images), used, idx, ch, (i, j, c) -> fits(c, w[i][j], p);
+                       ntasks = ntasks, integers = integers)
 end

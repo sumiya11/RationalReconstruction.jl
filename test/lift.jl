@@ -60,9 +60,22 @@ end
         # no prime suits the learn
         @test lift(p -> nothing, apply) === nothing
     end
+    @testset "integers" begin
+        learn, apply = routines(bad = p -> p % 5 == 2)
+        for threads in (1, 4)
+            r = lift(learn, apply; threads = threads, integers = true)
+            @test [r.zz[i] .// r.dens[i] for i in eachindex(r.zz)] == VECS
+            @test all(i -> r.qq[i] == r.zz[i], eachindex(r.zz))
+        end
+        @test_throws ArgumentError lift(learn, apply; integers = true, recheck = true)
+    end
     @testset "check, nothing to lift" begin
         learn, apply = routines()
-        @test_throws ErrorException lift(learn, apply, (qq, p) -> false)
+        # a failed check opens every vector again: lifted afresh with the next turns
+        nfail = Ref(0)
+        r = lift(learn, apply, (qq, p) -> (nfail[] += 1) > 1)
+        @test r.qq == VECS && nfail[] == 2
+        @test_throws ErrorException lift(learn, apply, (qq, p) -> false; maxprimes = 200)
         @test_throws ErrorException lift(learn, apply; maxprimes = 2)
         r = lift(p -> (nothing, (Int[], Vector{UInt64}[])), (t, ps) -> [(Int[], Vector{UInt64}[]) for _ in ps])
         @test isempty(r.qq) && r.primes == [UInt64(268435399)]
