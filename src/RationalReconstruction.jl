@@ -450,8 +450,9 @@ function _reconstruct(u::BigInt, L::BigInt, M::BigInt, T::Int, accept, w::_Work;
         tk < 0 ? G.neg!(b.x, rk) : G.set!(b.x, rk)
         G.mul!(b.y, tk, L); b.y < 0 && G.neg!(b.y, b.y)
         c = integers ? Frac(b.x, b.y) : _over(b.x, b.y, w.g)
+        # |tk| copied: abs would give tk itself, a buffer of w
         accept(c) && return (c, false, Int(G.sizeinbase(rk, 2)) + Int(G.sizeinbase(tk, 2)) + T,
-                             abs(tk))
+                             tk < 0 ? -tk : G.set(tk))
     end
     nothing
 end
@@ -484,8 +485,8 @@ call to the next. Returns whether every coefficient is settled.
 Each coefficient is tried scaled by the chain of its vector, by the denominator
 of its settled neighbour, by the chain of the vector before, and by the lcm of
 all the chains. With `ntasks > 1` and a modulus of at least 4000 bits, the top
-of each vector is tried by windows of `ntasks` coefficients, doubled while
-every coefficient settles, side by side; then the bottom, one by one.
+of each vector is tried by windows of coefficients side by side, from `ntasks`
+on and doubled while every coefficient settles; then the bottom, one by one.
 """
 function crt_and_ratrec!(
     table_qq::Vector{Vector{Rational{BigInt}}},
@@ -623,52 +624,54 @@ function crt_and_ratrec!(
         end
     end
 
-    if ntasks <= 1 || Mbits < 4000
-        # the attempt ends at the first vector that stays open: the later ones, as a rule
-        # larger, wait for more moduli (grobx, q-combine-threads.2: an attempt ends after the
-        # first group that holds an element it did not keep)
-        for i in eachindex(table_zz)
-            while isopen(i)
+    # from the top: one by one, or with ntasks > 1 by windows of coefficients tried side by side
+    # over the chain as it was, doubled while every coefficient settles; a result is kept only
+    # where the chain has not grown since, else the coefficient is tried again
+    par = ntasks > 1 && Mbits >= 4000
+    wks = par ? [_Work(M, T) for _ in 1:ntasks] : _Work[]
+    function top!(i)
+        w = 1
+        while isopen(i)
+            if !par || w == 1
                 j = idx[i]
                 r = try1(i, j, ch.dens[i], topnb(i, j), ch.above[i])
-                r === nothing && break
+                r === nothing && return
+                settled!(i, j, r, true)
+                par && (w = ntasks)
+                continue
+            end
+            js = idx[i]:-1:max(ch.lo[i], idx[i] - w + 1)
+            d0, g0, above = ch.dens[i], glob, ch.above[i]
+            # the chain's residues computed here, the tasks only read them
+            fast = gfast && _lres!(ch, i, d0, K) !== nothing
+            out = Vector{Any}(undef, length(js))
+            parts = Iterators.partition(eachindex(js), cld(length(js), ntasks))
+            @sync for (b, ts) in enumerate(parts)
+                Threads.@spawn for t in ts
+                    j = js[t]
+                    out[t] = try1(i, j, d0, t == 1 ? topnb(i, j) : 0, above, true, wks[b], g0, fast)
+                end
+            end
+            for t in eachindex(js)
+                j = js[t]
+                isopen(i) && j == idx[i] || break
+                r = out[t] === nothing || ch.dens[i] != d0 ?
+                    try1(i, j, ch.dens[i], topnb(i, j), ch.above[i]) : out[t]
+                r === nothing && return
                 settled!(i, j, r, true)
             end
-            bottom!(i)
-            isopen(i) && return false
+            w *= 2
         end
-        return all(iszero, idx)
     end
 
-    w = zeros(Int, length(table_zz))
+    # the attempt ends at the first vector that stays open: the later ones, as a rule larger,
+    # wait for more moduli (grobx, q-combine-threads.2: an attempt ends after the first group
+    # that holds an element it did not keep)
     for i in eachindex(table_zz)
-        isopen(i) || continue
-        j = idx[i]
-        r = try1(i, j, ch.dens[i], topnb(i, j), ch.above[i])
-        r === nothing && continue
-        settled!(i, j, r, true)
-        isopen(i) && (w[i] = ntasks)
+        top!(i)
+        bottom!(i)
+        isopen(i) && return false
     end
-    while any(>(0), w)
-        jobs = [(i, j) for i in eachindex(w) if w[i] > 0 for j in idx[i]:-1:max(ch.lo[i], idx[i] - w[i] + 1)]
-        out = Vector{Any}(undef, length(jobs))
-        d0, g0 = copy(ch.dens), glob
-        Threads.@threads :dynamic for t in eachindex(jobs)
-            i, j = jobs[t]
-            out[t] = try1(i, j, d0[i], j == idx[i] ? topnb(i, j) : 0, ch.above[i], false, _Work(M, T), g0,
-                          false)
-        end
-        for t in eachindex(jobs)
-            i, j = jobs[t]
-            (w[i] > 0 && isopen(i) && j == idx[i]) || continue
-            r = out[t] === nothing ? try1(i, j, ch.dens[i], topnb(i, j), ch.above[i], false) : out[t]
-            r === nothing ? (w[i] = 0) : settled!(i, j, r, true)
-        end
-        for i in eachindex(w)
-            w[i] > 0 && (w[i] = isopen(i) ? 2 * w[i] : 0)
-        end
-    end
-    foreach(bottom!, eachindex(table_zz))
     all(iszero, idx)
 end
 

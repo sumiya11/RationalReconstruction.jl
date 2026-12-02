@@ -71,6 +71,19 @@ end
         qi, _ = lift_vecs(vecs; step = 16, ntasks = 4, integers = true)
         @test qi == vecs
     end
+    @testset "windows, chain growing within a window" begin
+        rng = MersenneTwister(4)
+        # from the top, each coefficient brings a new factor to the denominator; all of a size,
+        # they settle together, by whole windows
+        n = 40
+        fs = [big(rand(rng, big(10)^20:big(10)^21)) for _ in 1:n]
+        v = [big(rand(rng, big(10)^(300 + 21 * (j - 1)):big(10)^(301 + 21 * (j - 1)))) //
+             prod(fs[j:end]) for j in 1:n]
+        for integers in (false, true)
+            q, _ = lift_vecs([v, v]; step = 16, ntasks = 4, integers = integers)
+            @test q == [v, v]
+        end
+    end
     @testset "both ends, settled, reopen!" begin
         rng = MersenneTwister(3)
         # small coefficients at the bottom, a large one at the top: the bottom settles first
