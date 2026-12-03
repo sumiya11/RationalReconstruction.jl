@@ -249,6 +249,9 @@ function crt_precompute(moduli::AbstractVector{<:Integer})
     M, mults
 end
 
+_addmul_ui!(acc::BigInt, x::BigInt, r::Culong) =
+    ccall((:__gmpz_addmul_ui, Base.GMP.libgmp), Cvoid, (Ref{BigInt}, Ref{BigInt}, Culong), acc, x, r)
+
 """
     crt!(buf, M, mults, rems, tmp1 = BigInt(), tmp2 = BigInt()) -> buf
 
@@ -257,8 +260,12 @@ end
 function crt!(buf::BigInt, M::BigInt, mults::Vector{BigInt}, rems, tmp1::BigInt = BigInt(), tmp2::BigInt = BigInt())
     G.set_ui!(tmp1, 0)
     for (k, r) in enumerate(rems)
-        G.mul_ui!(tmp2, mults[k], UInt(r))
-        G.add!(tmp1, tmp2)
+        if !signbit(r) && r <= typemax(Culong)
+            _addmul_ui!(tmp1, mults[k], Culong(r))
+        else
+            G.mul!(tmp2, mults[k], BigInt(r))
+            G.add!(tmp1, tmp2)
+        end
     end
     G.fdiv_r!(buf, tmp1, M)
     buf
@@ -427,7 +434,7 @@ end
 # integer over L (its denominator then divides L)
 # |a| compared with |b|, and x mod p for a word p, without allocation (GMP)
 _cmpabs(a::BigInt, b::BigInt) = ccall((:__gmpz_cmpabs, Base.GMP.libgmp), Cint, (Ref{BigInt}, Ref{BigInt}), a, b)
-_fdiv_ui(x::BigInt, p::UInt64) = ccall((:__gmpz_fdiv_ui, Base.GMP.libgmp), Culong, (Ref{BigInt}, Culong), x, p)
+_fdiv_ui(x::BigInt, p::Culong) = ccall((:__gmpz_fdiv_ui, Base.GMP.libgmp), Culong, (Ref{BigInt}, Culong), x, p)
 
 # The buffers of one reconstruction: the residue, its scaled value, the signed value, a gcd,
 # the two of crt!, and the bounds of the round (M/2, and M/2^(T+1) under which v is small)
@@ -509,8 +516,14 @@ fits(c::Rational{BigInt}, z, p) = _fits(numerator(c), denominator(c), z, p)
 fits(c::Frac, z, p) = _fits(c.num, c.den, z, p)
 function _fits(n::BigInt, d::BigInt, z, p)
     q = UInt64(p)
-    dp = _fdiv_ui(d, q)
-    !iszero(dp) && _fdiv_ui(n, q) == UInt64(mod(UInt128(z) * UInt128(dp), q))
+    if q > typemax(Culong)
+        m = BigInt(q)
+        d = mod(denominator(c), m)
+        return !iszero(d) && iszero(mod(numerator(c) - BigInt(z) * d, m))
+    end
+    word = Culong(q)
+    dp = _fdiv_ui(denominator(c), word)
+    !iszero(dp) && _fdiv_ui(numerator(c), word) == UInt64(mod(UInt128(z) * UInt128(dp), q))
 end
 
 """

@@ -53,6 +53,23 @@ CRT[] = crt
         x = big(123456789012345678901234)
         @test crt!(BigInt(), M, mults, [mod(x, m) for m in moduli]) == mod(x, M)
     end
+    @testset "wide primes and residues" begin
+        p = UInt64(4294967311)
+        r = p - UInt64(1)
+        @test fits(-big(1)//big(1), r, p)
+        @test fits(-big(1)//big(2), r ÷ 2, p)
+        @test !fits(-big(1)//big(2), r, p)
+        @test !fits(big(1)//big(p), 0, p)
+
+        M, mults = crt_precompute([p])
+        @test crt!(BigInt(), M, mults, [r]) == big(r)
+        @test crt!(BigInt(), M, mults, [-1]) == big(r)
+        wide = UInt128(1) << 100
+        @test crt!(BigInt(), M, mults, [wide]) == mod(big(wide), M)
+
+        M, mults = crt_precompute(UInt64[3, p])
+        @test crt!(BigInt(), M, mults, UInt64[2, r]) == M - 1
+    end
     @testset "vectors" begin
         rng = MersenneTwister(1)
         # a shared denominator, its divisors in the coefficients, unbalanced sizes
