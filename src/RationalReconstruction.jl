@@ -18,6 +18,7 @@ export Chains, crt_precompute, crt!, mqrr, reconstruct, fits, crt_and_ratrec!, s
        lift, LiftResult
 
 const G = Base.GMP.MPZ
+using FLINT_jll: libflint
 
 """
     Chains(n)
@@ -53,6 +54,46 @@ Chains(n::Integer) = Chains(ones(BigInt, n), fill(false, n), zeros(Int, n), fill
                             zeros(Int, n), zeros(Int, n), zeros(Int, n), [BigInt[] for _ in 1:n],
                             UInt64[], Vector{UInt64}[], UInt64[], [UInt64[] for _ in 1:n],
                             [BigInt(0) for _ in 1:n], fill(false, n))
+
+# The Chinese remaindering of many vectors of residues modulo the same word-size moduli, by
+# FLINT's subproduct tree (fmpz_comb, fmpz_multi_CRT_ui): quasi-linear in the number of moduli.
+# The tree is shared; each task has its own temporary space and output.
+mutable struct _Comb
+    c::Vector{UInt64}       # fmpz_comb_struct (40 words in FLINT 3.x), room to spare
+    primes::Vector{UInt64}
+    function _Comb(moduli)
+        x = new(zeros(UInt64, 128), UInt64.(moduli))
+        ccall((:fmpz_comb_init, libflint), Cvoid, (Ptr{UInt64}, Ptr{UInt64}, Int), x.c, x.primes,
+              length(x.primes))
+        finalizer(y -> ccall((:fmpz_comb_clear, libflint), Cvoid, (Ptr{UInt64},), y.c), x)
+    end
+end
+mutable struct _CombTemp
+    t::Vector{UInt64}       # fmpz_comb_temp_struct (4 words), room to spare
+    z::Base.RefValue{Int}   # an fmpz
+    r::Vector{UInt64}       # the residues of one coefficient
+    comb::_Comb
+    function _CombTemp(comb::_Comb)
+        x = new(zeros(UInt64, 16), Ref(0), Vector{UInt64}(undef, length(comb.primes)), comb)
+        ccall((:fmpz_comb_temp_init, libflint), Cvoid, (Ptr{UInt64}, Ptr{UInt64}), x.t, comb.c)
+        finalizer(x) do y
+            ccall((:fmpz_comb_temp_clear, libflint), Cvoid, (Ptr{UInt64},), y.t)
+            ccall((:fmpz_clear, libflint), Cvoid, (Ref{Int},), y.z)
+        end
+    end
+end
+# u = the residue in [0, M) of the residues r(k) modulo the moduli of the tree
+function _crt_tree!(u::BigInt, ct::_CombTemp, r::F) where {F}
+    @inbounds for k in eachindex(ct.r)
+        ct.r[k] = UInt64(r(k))
+    end
+    GC.@preserve ct begin
+        ccall((:fmpz_multi_CRT_ui, libflint), Cvoid, (Ref{Int}, Ptr{UInt64}, Ptr{UInt64}, Ptr{UInt64}, Cint),
+              ct.z, ct.r, ct.comb.c, ct.t, 0)
+        ccall((:fmpz_get_mpz, libflint), Cvoid, (Ref{BigInt}, Ref{Int}), u, ct.z)
+    end
+    u
+end
 
 # Garner's constants extended to `moduli`, which extend those seen (else taken afresh): false
 # where a modulus is not below 2^32
@@ -402,10 +443,11 @@ struct _Work
     mq::_MQ
     d::Vector{UInt64}
     limbs::Vector{UInt64}
+    ct::Union{Nothing,_CombTemp}
 end
-_Work(M::BigInt, T::Int) = _Work(BigInt(), BigInt(), BigInt(), BigInt(), BigInt(), BigInt(), M >> 1,
-                                 (M - 1) >> (T + 1), _MQ(), UInt64[],
-                                 zeros(UInt64, 8))
+_Work(M::BigInt, T::Int, comb = nothing) =
+    _Work(BigInt(), BigInt(), BigInt(), BigInt(), BigInt(), BigInt(), M >> 1, (M - 1) >> (T + 1), _MQ(),
+          UInt64[], zeros(UInt64, 8), comb === nothing ? nothing : _CombTemp(comb))
 
 # x = a / b where b divides a (GMP's mpz_divexact)
 _divexact!(x::BigInt, a::BigInt, b::BigInt) =
@@ -488,6 +530,10 @@ of its settled neighbour, by the chain of the vector before, and by the lcm of
 all the chains. The attempt ends at the first vector that stays open; with
 `ntasks > 1` the vectors are lifted side by side, taken in order, none beyond
 the first that stays open (grobx's groups).
+
+`crt = :tree` takes the residues modulo the product of the moduli by FLINT's
+subproduct tree; `crt = :garner`, by Garner's digits in words with `integers`
+(ended at the first digit 0 or p − 1), else by `crt!`.
 """
 function crt_and_ratrec!(
     table_qq::Vector{Vector{Rational{BigInt}}},
@@ -498,12 +544,16 @@ function crt_and_ratrec!(
     ch::Chains,
     accept;
     ntasks::Int = 1,
-    integers::Bool = false
+    integers::Bool = false,
+    crt::Symbol = :tree
 )
-    M, mults = crt_precompute(moduli)
+    crt in (:tree, :garner) || throw(ArgumentError("crt_and_ratrec!: crt is :tree or :garner"))
+    tree = crt === :tree
     K = length(moduli)
-    # the conversion in words, where every modulus is below 2^32 and above 2^(T+1)
-    gfast = integers && _garner!(ch, moduli) &&
+    M, mults = tree ? (prod(BigInt, moduli), nothing) : crt_precompute(moduli)
+    comb = tree ? _Comb(moduli) : nothing
+    # Garner: the conversion in words, where every modulus is below 2^32 and above 2^(T+1)
+    gfast = !tree && integers && _garner!(ch, moduli) &&
             all(p -> p > UInt64(1) << (threshold(M) + 1), ch.gmods)
     if integers
         for i in eachindex(table_zz)
@@ -512,7 +562,7 @@ function crt_and_ratrec!(
     end
     T = threshold(M)
     Mbits = ndigits(M, base = 2)
-    wk = _Work(M, T)
+    wk = _Work(M, T, comb)
     glob = reduce(lcm, ch.dens; init = BigInt(1))
     isopen(i) = idx[i] >= ch.lo[i]
 
@@ -531,7 +581,11 @@ function crt_and_ratrec!(
             end
         end
         u = table_zz[i][j]
-        crt!(u, M, mults, (images[k][i][j] for k in eachindex(images)), wk.t1, wk.t2)
+        if tree
+            _crt_tree!(u, wk.ct, k -> images[k][i][j])
+        else
+            crt!(u, M, mults, (images[k][i][j] for k in eachindex(images)), wk.t1, wk.t2)
+        end
         acc = c -> accept(i, j, c)
         da = nb == 0 ? chain : integers ? ch.over[i][nb] : denominator(table_qq[i][nb])
         # the chain of the vector before, a guess where the vectors share their denominators
@@ -655,7 +709,7 @@ function crt_and_ratrec!(
     next, first_open = Threads.Atomic{Int}(1), Threads.Atomic{Int}(nvec + 1)
     @sync for _ in 1:ntasks
         Threads.@spawn begin
-            w = _Work(M, T)
+            w = _Work(M, T, comb)
             while (i = Threads.atomic_add!(next, 1)) <= nvec && i < first_open[]
                 isopen(i) || continue
                 top!(i, w, g0, dp, false)

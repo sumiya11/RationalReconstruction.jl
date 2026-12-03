@@ -11,6 +11,8 @@ function primes_below(x, n)
 end
 img(c, p) = mod(numerator(c) * invmod(denominator(c), p), p)
 
+const CRT = Ref(:tree)
+
 # lifts `vecs`, adding `step` primes per round; the last prime of a round is the witness
 function lift_vecs(vecs; step = 4, ntasks = 1, integers = false)
     ps = primes_below(2^28, 4000)
@@ -26,7 +28,7 @@ function lift_vecs(vecs; step = 4, ntasks = 1, integers = false)
         images = [[[img(c, p) for c in v] for v in vecs] for p in moduli]
         wit = [[img(c, w) for c in v] for v in vecs]
         ok = crt_and_ratrec!(qq, zz, images, moduli, idx, ch, (i, j, c) -> fits(c, wit[i][j], w);
-                             ntasks = ntasks, integers = integers)
+                             ntasks = ntasks, integers = integers, crt = CRT[])
         ok || continue
         integers || return qq, used
         dens = integers!(zz, ch)
@@ -34,7 +36,9 @@ function lift_vecs(vecs; step = 4, ntasks = 1, integers = false)
     end
 end
 
-@testset "RationalReconstruction" begin
+for crt in (:tree, :garner)
+CRT[] = crt
+@testset "RationalReconstruction, crt = $crt" begin
     @testset "mqrr" begin
         M = big(268435399) * big(268435367) * big(268435361)
         for c in (3 // big(7), -5 // big(123456789), big(2)^40 // big(3), 1 // big(2)^60)
@@ -113,6 +117,7 @@ end
         qq, used = lift_vecs([v, reverse(v)])
         @test qq == [v, reverse(v)]
     end
+end
 end
 
 include("lift.jl")

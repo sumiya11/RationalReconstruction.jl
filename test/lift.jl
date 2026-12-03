@@ -69,6 +69,14 @@ end
         end
         @test_throws ArgumentError lift(learn, apply; integers = true, recheck = true)
     end
+    @testset "crt: tree and garner" begin
+        learn, apply = routines(bad = p -> p % 5 == 2)
+        for crt in (:tree, :garner), integers in (false, true), threads in (1, 4)
+            r = lift(learn, apply; threads, integers, crt)
+            @test r.qq == VECS || [r.zz[i] .// r.dens[i] for i in eachindex(r.zz)] == VECS
+        end
+        @test_throws ArgumentError lift(learn, apply; crt = :other)
+    end
     @testset "check, nothing to lift" begin
         learn, apply = routines()
         # a failed check opens every vector again: lifted afresh with the next turns

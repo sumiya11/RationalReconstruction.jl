@@ -59,6 +59,8 @@ Keywords:
 - `maxprimes = typemax(Int)`: an error is raised beyond this many primes;
 - `integers = false`: the vectors lifted as integers over one denominator each
   (`crt_and_ratrec!(...; integers = true)`, then `integers!`);
+- `crt = :tree`: the Chinese remaindering, by FLINT's subproduct tree, or `:garner`
+  (Garner's digits in words with integers, else `crt!`);
 - `log = (event, x) -> nothing`: called with `:bad` (a prime), `:turn` (primes
   used), `:check`, `:fail` (the check failed) and `:ok`.
 """
@@ -67,16 +69,17 @@ function lift(learn, apply, check = (qq, p) -> true;
               turn = n -> max(n ÷ 10, 2), witness = nothing, each::Bool = false,
               recheck::Bool = false, copytrace = deepcopy, maxlearn::Integer = 3,
               relearn::Real = 0.5, maxprimes::Integer = typemax(Int), integers::Bool = false,
-              log = (event, x) -> nothing)
+              crt::Symbol = :tree, log = (event, x) -> nothing)
     integers && recheck &&
         throw(ArgumentError("lift: recheck reads the rationals, not kept with integers"))
+    crt in (:tree, :garner) || throw(ArgumentError("lift: crt is :tree or :garner"))
     src = UInt64(2)^bits
     while true
         L = _learn(learn, src, maxlearn)
         L === nothing && return nothing
         p0, trace, img0, src = L
         r = _lift_from(p0, trace, img0, src, apply, check, block, threads, turn, witness,
-                       each, recheck, copytrace, relearn, maxprimes, integers, log)
+                       each, recheck, copytrace, relearn, maxprimes, integers, crt, log)
         r isa LiftResult && return r
         src = r     # relearn: the learn prime was unlucky
     end
@@ -125,7 +128,7 @@ function _primes!(src, n)
 end
 
 function _lift_from(p0, trace, img0, src, apply, check, block, threads, turn, witness, each,
-                    recheck, copytrace, relearn, maxprimes, integers, log)
+                    recheck, copytrace, relearn, maxprimes, integers, crt, log)
     shape0, v0 = img0
     used, images = UInt64[p0], Any[v0]
     qq = [Vector{Rational{BigInt}}(undef, length(v)) for v in v0]
@@ -166,13 +169,14 @@ function _lift_from(p0, trace, img0, src, apply, check, block, threads, turn, wi
             for k in good
                 push!(used, ps[k]); push!(images, out[k][2])
             end
-            done = _try!(qq, zz, images, used, idx, ch, witness, recheck, length(traces), integers)
+            done = _try!(qq, zz, images, used, idx, ch, witness, recheck, length(traces), integers,
+                         crt)
         else
             wits = each ? good : (isempty(good) ? Int[] : [good[end]])
             for k in good
                 if k in wits
                     done = _try!(qq, zz, images, used, idx, ch, (ps[k], out[k][2]), recheck,
-                                 length(traces), integers)
+                                 length(traces), integers, crt)
                     done && break
                 end
                 push!(used, ps[k]); push!(images, out[k][2])
@@ -208,7 +212,8 @@ end
 
 # one reconstruction modulo the primes `used`, the coefficients kept where they reduce to the
 # values of the witness (p, w)
-function _try!(qq, zz, images, used, idx, ch, (p, w), recheck, ntasks, integers = false)
+function _try!(qq, zz, images, used, idx, ch, (p, w), recheck, ntasks, integers = false,
+               crt = :tree)
     if recheck
         for i in eachindex(qq)
             n = length(qq[i])
@@ -217,5 +222,5 @@ function _try!(qq, zz, images, used, idx, ch, (p, w), recheck, ntasks, integers 
     end
     # the images in a vector of their own type, not Any: the inner loops are then compiled for it
     crt_and_ratrec!(qq, zz, identity.(images), used, idx, ch, (i, j, c) -> fits(c, w[i][j], p);
-                       ntasks = ntasks, integers = integers)
+                       ntasks = ntasks, integers = integers, crt = crt)
 end
