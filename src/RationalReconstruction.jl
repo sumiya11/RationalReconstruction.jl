@@ -125,7 +125,7 @@ function _lres!(ch::Chains, i, L::BigInt, K)
         empty!(r); ch.lfor[i] = L; ch.lunit[i] = true
     end
     for t in (length(r)+1):K
-        x = _fdiv_ui(L, ch.gmods[t])
+        x = _fdiv_ui(L, Culong(ch.gmods[t]))
         push!(r, x)
         iszero(x) && (ch.lunit[i] = false)
     end
@@ -271,7 +271,8 @@ function crt!(buf::BigInt, M::BigInt, mults::Vector{BigInt}, rems, tmp1::BigInt 
     buf
 end
 
-const _COF = Int128(1) << 62
+# Batch coefficients are passed to GMP's mpz_mul_si as signed C longs.
+const _COF = Int128(1) << (8 * sizeof(Clong) - 2)
 # floor(x / y), by subtraction for the small quotients, the most frequent ones
 @inline function _quo(x::Int128, y::Int128)
     if x >= 0 && y > 0
@@ -309,9 +310,10 @@ _MQ() = _MQ((BigInt() for _ in 1:16)..., false)
 
 # x = a, 0 <= a < 2^127
 function _set128!(x::BigInt, a::Int128)
-    G.set_ui!(x, UInt64(a >> 64))
-    G.mul_2exp!(x, x, 64)
-    G.add_ui!(x, x, UInt64(a & typemax(UInt64)))
+    ccall((:__gmpz_import, Base.GMP.libgmp), Cvoid,
+          (Ref{BigInt}, Csize_t, Cint, Csize_t, Cint, Csize_t, Ref{Int128}),
+          x, 1, 1, sizeof(a), 0, 0, a)
+    x
 end
 
 # mqrr in the buffers b: the pair before the first quotient of at least 2^T in (b.fn, b.fd),
@@ -340,12 +342,12 @@ function _mqrr_run!(bf::_MQ, T::Int, first::Bool)
     stop = false
     while !iszero(r1)
         # Lehmer (Knuth, algorithm L) on the 125 leading bits: the quotients, as long as they are
-        # those of the numbers and the cofactors stay below 2^62, applied at once; a quotient of
+        # those of the numbers and the cofactors stay within _COF, applied at once; a quotient of
         # at least 2^T ends the run, its step is made below in full
         n0 = Int(G.sizeinbase(r0, 2))
         if n0 <= 125
             # below 2^125 the remainders are machine integers: exact steps, the cofactors of
-            # (t0, t1) applied once they reach 2^62
+            # (t0, t1) applied before they would exceed _COF
             a, b = Int128(r0), Int128(r1)
             A, B, C, D = Int128(1), Int128(0), Int128(0), Int128(1)
             while b != 0
@@ -518,12 +520,12 @@ function _fits(n::BigInt, d::BigInt, z, p)
     q = UInt64(p)
     if q > typemax(Culong)
         m = BigInt(q)
-        d = mod(denominator(c), m)
-        return !iszero(d) && iszero(mod(numerator(c) - BigInt(z) * d, m))
+        dp = mod(d, m)
+        return !iszero(dp) && iszero(mod(n - BigInt(z) * dp, m))
     end
     word = Culong(q)
-    dp = _fdiv_ui(denominator(c), word)
-    !iszero(dp) && _fdiv_ui(numerator(c), word) == UInt64(mod(UInt128(z) * UInt128(dp), q))
+    dp = _fdiv_ui(d, word)
+    !iszero(dp) && _fdiv_ui(n, word) == UInt64(mod(UInt128(z) * UInt128(dp), q))
 end
 
 """
@@ -637,7 +639,7 @@ function crt_and_ratrec!(
                         rs = ch.lres[i]
                         for t in eachindex(rs)
                             p = ch.gmods[t]
-                            rs[t] = rs[t] * _fdiv_ui(r[5], p) % p
+                            rs[t] = rs[t] * _fdiv_ui(r[5], Culong(p)) % p
                             iszero(rs[t]) && (ch.lunit[i] = false)
                         end
                         ch.lfor[i] = ch.dens[i]
