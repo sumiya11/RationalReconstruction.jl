@@ -54,8 +54,7 @@ function main(args)
     emit(s) = isempty(out) ? println(s) : open(io -> println(io, s), out, "a")
     emit("# " * Dates.format(now(), "yyyy-mm-dd HH:MM") * "  " * Sys.cpu_info()[1].model *
          "  julia $VERSION  threads " * o["threads"])
-    stack = readchomp(`$(Base.julia_cmd()) --project=$env -e
-                       "include(\"$(joinpath(BENCH, "common.jl"))\"); print_stack()"`)
+    stack = readchomp(`$(Base.julia_cmd()) --project=$env -L $(joinpath(BENCH, "common.jl")) -e "print_stack()"`)
     emit(stack)
     vars = ("BENCH_LABEL" => o["label"], "BENCH_SYSTEMS" => o["systems"], "BENCH_OUT" => out)
     for s in o["suites"]
